@@ -1,4 +1,4 @@
-const TOKEN_STORAGE_KEY = "scholartube_edu_token";
+export const TOKEN_STORAGE_KEY = "scholartube_edu_token";
 
 export function readStoredToken(): string | null {
   try {

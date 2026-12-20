@@ -3,6 +3,11 @@ import type { Language, TranscriptOptions } from "@/types/api";
 export type TranscriptPriority = "vi-first" | "en-first";
 export type TranslationTarget = Language | "none";
 
+export const OUTPUT_LANGUAGES: { value: Language; label: string }[] = [
+  { value: "vi", label: "Tiếng Việt" },
+  { value: "en", label: "English" },
+];
+
 export const TRANSCRIPT_PRIORITIES: { value: TranscriptPriority; label: string }[] = [
   { value: "vi-first", label: "Vietnamese → English" },
   { value: "en-first", label: "English → Vietnamese" },

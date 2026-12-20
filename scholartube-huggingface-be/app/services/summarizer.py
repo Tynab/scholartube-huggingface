@@ -18,12 +18,11 @@ import re
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings
-from app.models.video import TranscriptChunk
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +110,7 @@ class HuggingFaceChatClient:
         )
 
     def invoke(self, *, system: str, user: str, max_tokens: int | None = None) -> str:
+        """One chat completion. Raises LLMRequestError when the answer is empty or was cut off."""
         try:
             response = self.client.chat_completion(
                 messages=[
@@ -120,12 +120,17 @@ class HuggingFaceChatClient:
                 max_tokens=max_tokens or self.max_tokens,
                 temperature=self.temperature,
             )
-            content = response.choices[0].message.content
+            choice = response.choices[0]
+            content = choice.message.content
+            finish_reason = getattr(choice, "finish_reason", None)
         except Exception as exc:  # the client raises many different error types
             # Provider errors can echo request details, so the full error is only logged.
             logger.exception("Hugging Face inference failed for model %s", self.model)
             raise LLMRequestError(f"Hugging Face inference failed ({exc.__class__.__name__}). Try again later.") from exc
 
+        if finish_reason == "length":
+            # A truncated answer would be an incomplete summary or broken JSON.
+            raise LLMRequestError("The AI answer was cut off. Raise HF_FINAL_MAX_TOKENS or HF_MAX_TOKENS and try again.")
         if not content or not content.strip():
             raise LLMRequestError("Hugging Face returned an empty response.")
         return content.strip()
@@ -154,13 +159,13 @@ def ensure_provider_ready(settings: Settings, model_name: str | None) -> str:
 def summarize_transcript(
     *,
     settings: Settings,
-    chunks: Sequence[TranscriptChunk],
+    chunks: Sequence[ChunkLike],
     language: str,
     detail_level: str,
     temperature: float,
     model_name: str | None,
 ) -> tuple[str, str]:
-    groups = group_chunks(chunks, max_groups=settings.hf_max_map_calls)
+    groups = group_chunks(chunks, max_groups=settings.hf_max_map_calls, max_chars=settings.hf_max_group_chars)
     model = resolve_model(settings, model_name)
     llm = HuggingFaceChatClient(settings=settings, model=model, temperature=temperature)
     language_name = _language_name(language)
@@ -202,6 +207,7 @@ def summarize_transcript(
             else "You are a senior synthesis assistant prioritizing accuracy, structure, and study value."
         ),
         user=f"{final_instruction}\n\n{_summary_format(language=language, detail_level=detail_level)}\n\nSOURCE NOTES:\n{reduced}",
+        max_tokens=settings.hf_final_max_tokens,
     )
     return result, model
 
@@ -209,7 +215,7 @@ def summarize_transcript(
 def generate_study_artifact(
     *,
     settings: Settings,
-    chunks: Sequence[TranscriptChunk],
+    chunks: Sequence[ChunkLike],
     artifact_type: str,
     language: str,
     temperature: float,
@@ -217,7 +223,7 @@ def generate_study_artifact(
 ) -> tuple[dict[str, Any], str]:
     if artifact_type not in ARTIFACT_ITEM_MODELS:
         raise LLMRequestError(f"Unsupported study artifact type: {artifact_type}")
-    groups = group_chunks(chunks, max_groups=settings.hf_max_map_calls)
+    groups = group_chunks(chunks, max_groups=settings.hf_max_map_calls, max_chars=settings.hf_max_group_chars)
     model = resolve_model(settings, model_name)
     llm = HuggingFaceChatClient(settings=settings, model=model, temperature=temperature)
     language_name = _language_name(language)
@@ -260,11 +266,33 @@ def generate_study_artifact(
             "Loại bỏ nội dung trùng, bảo đảm bao phủ toàn bài và giữ source_chunk/source_time cho từng item."
             f"\n\nCONSOLIDATED CANDIDATES:\n{reduced}"
         ),
+        max_tokens=settings.hf_final_max_tokens,
     )
     return validate_artifact(artifact_type, parse_json_payload(raw)), model
 
 
 # --- Transcript grouping -----------------------------------------------------------------
+
+
+class ChunkLike(Protocol):
+    chunk_index: int
+    start_seconds: float | None
+    end_seconds: float | None
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptText:
+    """A plain copy of one transcript chunk, safe to use after the database session is closed."""
+
+    chunk_index: int
+    start_seconds: float | None
+    end_seconds: float | None
+    text: str
+
+
+def snapshot_chunks(chunks: Iterable[ChunkLike]) -> list[TranscriptText]:
+    return [TranscriptText(chunk.chunk_index, chunk.start_seconds, chunk.end_seconds, chunk.text) for chunk in chunks]
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,25 +316,64 @@ class SourceGroup:
         return f"{start}-{format_seconds(self.end_seconds)}" if self.end_seconds is not None else start
 
 
-def group_chunks(chunks: Sequence[TranscriptChunk], *, max_groups: int) -> list[SourceGroup]:
-    """Merge consecutive non-empty chunks into at most `max_groups` groups. Every chunk is kept."""
+def group_chunks(chunks: Sequence[ChunkLike], *, max_groups: int, max_chars: int | None = None) -> list[SourceGroup]:
+    """Merge consecutive non-empty chunks into at most `max_groups` groups. Every chunk is kept.
+
+    With `max_chars`, no group holds more text than that (a very long chunk is split), so every
+    prompt fits in the model's context. A transcript that cannot fit is refused rather than cut short.
+    """
     usable = [chunk for chunk in sorted(chunks, key=lambda item: item.chunk_index) if chunk.text and chunk.text.strip()]
     if not usable:
         raise LLMRequestError("Transcript has no non-empty chunks.")
-    size = max(1, math.ceil(len(usable) / max(1, max_groups)))
-    groups: list[SourceGroup] = []
-    for start in range(0, len(usable), size):
-        batch = usable[start : start + size]
-        groups.append(
-            SourceGroup(
-                first_chunk=batch[0].chunk_index,
-                last_chunk=batch[-1].chunk_index,
-                start_seconds=batch[0].start_seconds,
-                end_seconds=batch[-1].end_seconds,
-                text="\n".join(chunk.text.strip() for chunk in batch),
-            )
+    pieces = [piece for chunk in usable for piece in _split_long_chunk(chunk, max_chars)]
+
+    # Even groups of consecutive pieces, then any group over the text budget is split again.
+    size = max(1, math.ceil(len(pieces) / max(1, max_groups)))
+    batches: list[list[TranscriptText]] = []
+    for start in range(0, len(pieces), size):
+        batches.extend(_split_by_chars(pieces[start : start + size], max_chars))
+    if len(batches) > max_groups:
+        total_chars = sum(len(piece.text) for piece in pieces)
+        raise LLMRequestError(
+            f"This transcript is too long for the current limits ({total_chars} characters). Raise HF_MAX_MAP_CALLS or HF_MAX_GROUP_CHARS."
         )
-    return groups
+    return [
+        SourceGroup(
+            first_chunk=batch[0].chunk_index,
+            last_chunk=batch[-1].chunk_index,
+            start_seconds=batch[0].start_seconds,
+            end_seconds=batch[-1].end_seconds,
+            text="\n".join(item.text for item in batch),
+        )
+        for batch in batches
+    ]
+
+
+def _split_by_chars(batch: list[TranscriptText], max_chars: int | None) -> list[list[TranscriptText]]:
+    if not max_chars:
+        return [batch]
+    result: list[list[TranscriptText]] = [[]]
+    used = 0
+    for piece in batch:
+        if result[-1] and used + len(piece.text) > max_chars:
+            result.append([])
+            used = 0
+        result[-1].append(piece)
+        used += len(piece.text) + 1
+    return result
+
+
+def _split_long_chunk(chunk: ChunkLike, max_chars: int | None) -> list[TranscriptText]:
+    text = chunk.text.strip()
+    if not max_chars or len(text) <= max_chars:
+        return [TranscriptText(chunk.chunk_index, chunk.start_seconds, chunk.end_seconds, text)]
+    parts: list[TranscriptText] = []
+    while text:
+        cut = text.rfind(" ", 0, max_chars) if len(text) > max_chars else len(text)
+        cut = cut if cut > 0 else max_chars
+        parts.append(TranscriptText(chunk.chunk_index, chunk.start_seconds, chunk.end_seconds, text[:cut].strip()))
+        text = text[cut:].strip()
+    return parts
 
 
 def _parallel_map(function: Callable[[T], R], items: Sequence[T], *, max_concurrency: int) -> list[R]:

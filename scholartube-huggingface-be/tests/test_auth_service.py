@@ -80,3 +80,16 @@ def test_placeholder_secret_is_refused_outside_development() -> None:
         Settings(ENVIRONMENT="production", SECRET_KEY="change-me-in-production").validate_runtime()
     Settings(ENVIRONMENT="development", SECRET_KEY="change-me-in-production").validate_runtime()
     Settings(ENVIRONMENT="production", SECRET_KEY="x" * 40).validate_runtime()
+
+
+def test_placeholder_secret_becomes_random_in_local_environments() -> None:
+    first = Settings(ENVIRONMENT="development", SECRET_KEY="change-me-in-production")
+    second = Settings(ENVIRONMENT="development", SECRET_KEY="change-me-in-production")
+    assert first.secret_key_is_ephemeral and first.secret_key != "change-me-in-production"
+    assert first.secret_key != second.secret_key
+    assert Settings(ENVIRONMENT="development", SECRET_KEY="y" * 40).secret_key == "y" * 40
+
+
+def test_environment_defaults_to_production() -> None:
+    # A forgotten ENVIRONMENT must not enable demo accounts or a placeholder SECRET_KEY.
+    assert Settings.model_fields["environment"].default == "production"

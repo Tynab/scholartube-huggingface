@@ -17,6 +17,6 @@ def test_single_migration_head() -> None:
 def test_migrations_match_models(client: TestClient) -> None:
     # The client fixture ran the migrations on startup.
     with engine.connect() as connection:
-        context = MigrationContext.configure(connection, opts={"compare_type": False})
+        context = MigrationContext.configure(connection, opts={"compare_type": True})
         differences = [diff for diff in compare_metadata(context, Base.metadata) if diff[0] != "remove_table"]
     assert differences == []

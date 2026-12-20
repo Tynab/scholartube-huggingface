@@ -10,11 +10,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN groupadd --system --gid 1001 scholartube \
-    && useradd --system --uid 1001 --gid scholartube --home-dir /app scholartube
+    && useradd --system --uid 1001 --gid scholartube --home-dir /app --no-create-home scholartube \
+    && mkdir -p /app/data \
+    && chown scholartube:scholartube /app/data
 
 COPY requirements.txt ./
-RUN pip install --upgrade pip \
-    && pip install --requirement requirements.txt
+RUN pip install --requirement requirements.txt
 
 COPY --chown=scholartube:scholartube app ./app
 COPY --chown=scholartube:scholartube migrations ./migrations
@@ -31,6 +32,13 @@ ENV SQLITE_PATH=/tmp/scholartube-test.db
 CMD ["python", "-m", "pytest"]
 
 FROM base AS runtime
+# Production unless overridden. SQLite (used when no PostgreSQL is configured) lives in the
+# writable /app/data volume. Uvicorn trusts X-Forwarded-For only from FORWARDED_ALLOW_IPS:
+# set it to your reverse proxy's address so rate limits see real client IPs.
+ENV ENVIRONMENT=production \
+    SQLITE_PATH=/app/data/scholartube.db \
+    FORWARDED_ALLOW_IPS=127.0.0.1
+VOLUME ["/app/data"]
 USER scholartube
 
 EXPOSE 8000

@@ -4,7 +4,7 @@ Next.js (App Router) + TypeScript frontend for ScholarTube Edu, Hugging Face edi
 
 ## Requirements
 
-- Node.js 20.9 or newer
+- Node.js 22.12 or newer (see `.nvmrc`)
 - The backend in [`../scholartube-huggingface-be`](../scholartube-huggingface-be) running (default `http://localhost:8000/api`)
 
 ## Run
@@ -42,7 +42,7 @@ The backend must allow the frontend origin in `BACKEND_CORS_ORIGINS`.
 | --- | --- |
 | `npm run dev` | Development server |
 | `npm run build` | Production build (standalone output for Docker) |
-| `npm start` | Serve the production build |
+| `npm start` | Serve the production build locally (the Docker image runs the standalone `server.js` instead) |
 | `npm run lint` | ESLint (Next.js core web vitals + TypeScript rules) |
 | `npm run typecheck` | TypeScript check without emitting files |
 | `npm test` | Unit tests (Vitest) for the API client and helpers |
@@ -52,7 +52,7 @@ The backend must allow the frontend origin in `BACKEND_CORS_ORIGINS`.
 ```text
 src/
   app/page.tsx          state, data loading and actions for the single-page app
-  components/           AuthScreen, CatalogPanel, LearningPanel, AiPanel, LessonPlayer, ui
+  components/           AuthScreen, CatalogPanel, LearningPanel, AiPanel, AdminPanel, LessonPlayer, ui
   hooks/                useDebouncedValue
   lib/api.ts            typed API client and error handling
   lib/course.ts         lesson selection helpers
@@ -62,8 +62,10 @@ src/
   types/api.ts          API response and payload types
 ```
 
-The AI panel lets the learner choose which subtitle track to try first (Vietnamese or English) and whether to translate subtitles before the summary, key concepts or flashcards are generated.
+The AI panel lets the learner choose the language of the study material, which subtitle track to try first (Vietnamese or English) and whether to translate subtitles first. A generation can be cancelled, and its result only appears if its lesson is still open. The AI buttons stay off while Hugging Face is not configured. Admins get a small user list to change roles.
+
+The app sends a Content-Security-Policy (only its API and YouTube are allowed) and, in production builds, HSTS.
 
 The open course and lesson are kept in the address bar (`?course=…&lesson=…`), so a lesson can be linked or reloaded. Locked lessons (not enrolled, not a preview) show a lock and no video.
 
-The session token is kept in `localStorage` under `scholartube_edu_token`. Logout revokes it on the server, and an expired or revoked token signs the user out.
+The session token is kept in `localStorage` under `scholartube_edu_token`. Logout revokes every token of the user on the server (all devices). Any request that comes back `401` signs the user out, and other open tabs follow a sign-in or sign-out.

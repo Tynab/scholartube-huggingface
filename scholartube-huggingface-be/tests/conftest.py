@@ -17,6 +17,8 @@ os.environ["SECRET_KEY"] = "test-secret-key-that-is-long-enough-1234567890"
 os.environ["SEED_DEMO_DATA"] = "true"
 os.environ["AI_REQUESTS_PER_HOUR"] = "3"
 os.environ["LOGIN_MAX_ATTEMPTS"] = "3"
+# Every test client request comes from the same address.
+os.environ["REGISTER_MAX_PER_HOUR"] = "10000"
 # CI also runs the suite against PostgreSQL by setting TEST_DATABASE_URL.
 if os.environ.get("TEST_DATABASE_URL"):
     os.environ["DATABASE_URL"] = os.environ["TEST_DATABASE_URL"]

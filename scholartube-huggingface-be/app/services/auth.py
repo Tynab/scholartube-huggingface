@@ -20,6 +20,9 @@ from app.models.learning import User
 PBKDF2_ITERATIONS = 600_000
 HASH_ALGORITHM = "pbkdf2_sha256"
 
+# Verified when the email is unknown, so a failed login costs the same time either way.
+DUMMY_PASSWORD_HASH = f"{HASH_ALGORITHM}${PBKDF2_ITERATIONS}$c2Nob2xhcnR1YmUtZHVtbXk$" + "A" * 43
+
 bearer_scheme = HTTPBearer(auto_error=False, description="Access token from /api/auth/login")
 
 

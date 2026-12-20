@@ -44,6 +44,8 @@ class SummaryCreate(BaseModel):
     chunk_size_seconds: int = Field(default=120, ge=15, le=600)
     preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=2)
     translate_to: Language | None = None
+    # Generate again even when a stored result exists (instructors of the course and admins only).
+    force: bool = False
 
 
 class StudyArtifactCreate(BaseModel):
@@ -56,6 +58,8 @@ class StudyArtifactCreate(BaseModel):
     chunk_size_seconds: int = Field(default=120, ge=15, le=600)
     preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=2)
     translate_to: Language | None = None
+    # Generate again even when a stored result exists (instructors of the course and admins only).
+    force: bool = False
 
 
 class TranscriptChunkRead(BaseModel):
@@ -63,6 +67,7 @@ class TranscriptChunkRead(BaseModel):
 
     id: str
     chunk_index: int
+    language: str = ""
     start_seconds: float | None = None
     end_seconds: float | None = None
     text: str

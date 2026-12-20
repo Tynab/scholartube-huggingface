@@ -11,13 +11,13 @@ interface LessonPlayerProps {
 
 export function LessonPlayer({ url, title }: LessonPlayerProps) {
   return (
-    <div className="playerFrame" aria-label={title}>
+    <figure className="playerFrame" aria-label={title}>
       <ReactPlayer
         src={url}
         controls
         playsInline
         style={{ width: "100%", height: "100%", aspectRatio: "16 / 9" }}
       />
-    </div>
+    </figure>
   );
 }

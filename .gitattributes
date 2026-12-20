@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Shell scripts and Dockerfiles run in Linux containers: always LF.
+*.sh text eol=lf
+Dockerfile text eol=lf

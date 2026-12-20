@@ -12,6 +12,8 @@ logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 BASELINE_REVISION = "0001_initial"
+# Arbitrary constant identifying the migration advisory lock.
+MIGRATION_LOCK_KEY = 7_326_118_042
 
 
 def alembic_config(connection: Connection | None = None) -> Config:
@@ -29,6 +31,9 @@ def upgrade_database(engine: Engine) -> None:
     tables but no `alembic_version`; they are stamped at the baseline first.
     """
     with engine.begin() as connection:
+        if connection.dialect.name == "postgresql":
+            # Several API replicas may start at once; only one migrates at a time.
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
         tables = set(inspect(connection).get_table_names())
         if "users" in tables and "alembic_version" not in tables:
             _add_legacy_password_hash(connection)

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, TypeVar
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
@@ -46,6 +48,7 @@ from app.schemas.video import (
 )
 from app.services import rate_limit
 from app.services.auth import (
+    DUMMY_PASSWORD_HASH,
     create_access_token,
     get_current_user,
     hash_password,
@@ -57,11 +60,19 @@ from app.services.summarizer import (
     LLMModelNotAllowedError,
     LLMNotConfiguredError,
     LLMRequestError,
+    TranscriptText,
     ensure_provider_ready,
     generate_study_artifact,
+    snapshot_chunks,
     summarize_transcript,
 )
-from app.services.youtube import InvalidYouTubeUrlError, TranscriptUnavailableError, load_transcript, normalize_youtube_url
+from app.services.youtube import (
+    InvalidYouTubeUrlError,
+    LoadedTranscript,
+    TranscriptUnavailableError,
+    load_transcript,
+    normalize_youtube_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +109,21 @@ def system_status(
 
 
 @router.post("/auth/register", response_model=AuthTokenRead, status_code=status.HTTP_201_CREATED)
-def register(payload: AuthRegisterCreate, db: Session = Depends(get_db)) -> AuthTokenRead:
+def register(
+    payload: AuthRegisterCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> AuthTokenRead:
+    # Hashing a password is deliberately slow, so sign-ups are limited per client IP.
+    rate_limit.consume(
+        db,
+        bucket="register",
+        key=_client_ip(request),
+        limit=settings.register_max_per_hour,
+        window=timedelta(hours=1),
+        message="Too many sign-ups from this address. Try again later.",
+    )
     email = str(payload.email).strip().lower()
     if db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
@@ -128,22 +153,29 @@ def login(
     settings: Settings = Depends(get_settings),
 ) -> AuthTokenRead:
     email = payload.email.strip().lower()
-    client_ip = request.client.host if request.client else "unknown"
-    limiter_key = f"{client_ip}|{email}"
+    client_ip = _client_ip(request)
     window = timedelta(minutes=settings.login_window_minutes)
-    rate_limit.ensure_allowed(
-        db,
-        bucket="login",
-        key=limiter_key,
-        limit=settings.login_max_attempts,
-        window=window,
-        message="Too many failed sign-in attempts. Try again later.",
-    )
+    message = "Too many failed sign-in attempts. Try again later."
+    # Each attempt is counted before the password is checked (so parallel guesses are counted too)
+    # and given back when it succeeds, so only failures add up: per IP and email, and per IP overall.
+    attempts = [
+        rate_limit.consume(db, bucket="login", key=f"{client_ip}|{email}", limit=settings.login_max_attempts, window=window, message=message)
+    ]
+    try:
+        attempts.append(
+            rate_limit.consume(db, bucket="login-ip", key=client_ip, limit=settings.login_max_attempts_per_ip, window=window, message=message)
+        )
+    except HTTPException:
+        rate_limit.release(db, attempts[0])
+        raise
 
     user = db.scalar(select(User).where(User.email == email))
-    if not user or not verify_password(payload.password, user.password_hash):
-        rate_limit.record_event(db, bucket="login", key=limiter_key)
+    # Unknown emails are checked against a dummy hash so that timing does not reveal which emails exist.
+    if not verify_password(payload.password, user.password_hash if user else DUMMY_PASSWORD_HASH) or not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+
+    for attempt in attempts:
+        rate_limit.release(db, attempt)
 
     if password_needs_rehash(user.password_hash):
         user.password_hash = hash_password(payload.password)
@@ -247,6 +279,7 @@ def get_course(
 @router.post("/marketplace/enrollments", response_model=EnrollmentRead, status_code=status.HTTP_201_CREATED)
 def create_enrollment(
     payload: EnrollmentCreate,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Enrollment:
@@ -258,6 +291,7 @@ def create_enrollment(
 
     existing = _find_enrollment(db, user_id=payload.user_id, course_id=payload.course_id)
     if existing:
+        response.status_code = status.HTTP_200_OK
         return existing
 
     enrollment = Enrollment(user_id=payload.user_id, course_id=payload.course_id, status="active", progress_percent=0)
@@ -269,6 +303,7 @@ def create_enrollment(
         db.rollback()
         existing = _find_enrollment(db, user_id=payload.user_id, course_id=payload.course_id)
         if existing:
+            response.status_code = status.HTTP_200_OK
             return existing
         raise
 
@@ -291,30 +326,23 @@ def update_progress(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lesson not found.")
 
     course = lesson.section.course
-    enrollment = _find_enrollment(db, user_id=payload.user_id, course_id=course.id)
+    # Locking the enrollment row serializes progress updates of one user in one course, so the
+    # course percentage below always counts every completed lesson (no lost updates).
+    enrollment = _find_enrollment(db, user_id=payload.user_id, course_id=course.id, for_update=True)
     if not enrollment:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Enroll in this course before tracking progress.")
 
-    completed = payload.completed or payload.progress_percent >= 100
-    for attempt in range(2):
-        progress = db.scalar(
-            select(LessonProgress).where(LessonProgress.user_id == payload.user_id, LessonProgress.lesson_id == payload.lesson_id)
-        )
-        if not progress:
-            progress = LessonProgress(user_id=payload.user_id, lesson_id=payload.lesson_id)
-            db.add(progress)
+    progress = db.scalar(select(LessonProgress).where(LessonProgress.user_id == payload.user_id, LessonProgress.lesson_id == payload.lesson_id))
+    if not progress:
+        progress = LessonProgress(user_id=payload.user_id, lesson_id=payload.lesson_id, status="in_progress", progress_percent=0)
+        db.add(progress)
 
-        progress.progress_percent = 100 if completed else payload.progress_percent
+    if progress.status != "completed":  # a completed lesson stays completed
+        completed = payload.completed or payload.progress_percent >= 100
+        progress.progress_percent = 100 if completed else max(progress.progress_percent or 0, payload.progress_percent)
         progress.status = "completed" if completed else "in_progress"
         progress.completed_at = datetime.now(UTC) if completed else None
-        try:
-            db.flush()
-            break
-        except IntegrityError:
-            db.rollback()
-            if attempt:
-                raise
-            enrollment = _find_enrollment(db, user_id=payload.user_id, course_id=course.id) or enrollment
+    db.flush()
 
     enrollment.progress_percent = _calculate_course_progress(db, user_id=payload.user_id, course=course)
     db.commit()
@@ -331,16 +359,9 @@ def get_lesson_study_state(
     language: str = Query(default="vi", pattern="^(vi|en)$"),
 ) -> LessonStudyStateRead:
     lesson = _require_lesson_access(db, current_user, lesson_id)
-
-    latest_summary = db.scalar(
-        select(Summary)
-        .where(Summary.video_id == lesson.video_id, Summary.language == language)
-        .order_by(Summary.created_at.desc())
-        .limit(1)
-    )
     return LessonStudyStateRead(
         lesson_id=lesson.id,
-        summary=latest_summary,
+        summary=_latest_summary(db, lesson.video_id, language),
         key_concepts=_latest_artifact(db, lesson.video_id, "key_concepts", language),
         flashcards=_latest_artifact(db, lesson.video_id, "flashcards", language),
     )
@@ -350,52 +371,68 @@ def get_lesson_study_state(
 def create_lesson_summary(
     lesson_id: str,
     payload: LessonSummaryCreate,
+    response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ) -> Summary:
-    _require_lesson_access(db, current_user, lesson_id)
-    _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
-    _consume_ai_quota(db, settings, current_user)
-    lesson = _ensure_lesson_transcript(db=db, settings=settings, lesson_id=lesson_id, options=_TranscriptOptions.from_payload(payload))
-    content, model = _run_ai(
-        lambda: summarize_transcript(
-            settings=settings,
-            chunks=lesson.video.chunks,
-            language=payload.language,
-            detail_level=payload.detail_level,
-            temperature=payload.temperature,
-            model_name=payload.model_name,
+    lesson = _require_lesson_access(db, current_user, lesson_id)
+    model = _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
+    if not (payload.force and _manages_course(current_user, lesson.section.course)):
+        cached = _latest_summary(db, lesson.video_id, payload.language, detail_level=payload.detail_level, model_name=model)
+        if cached:
+            response.status_code = status.HTTP_200_OK
+            return cached
+
+    video_id, youtube_url = lesson.video_id, lesson.youtube_url
+    with _ai_slot(), _ai_budget(db, settings, current_user):
+        video_id, chunks = _transcript_for(db, settings, video_id=video_id, youtube_url=youtube_url, options=_TranscriptOptions.from_payload(payload))
+        content, model = _run_ai(
+            lambda: summarize_transcript(
+                settings=settings,
+                chunks=chunks,
+                language=payload.language,
+                detail_level=payload.detail_level,
+                temperature=payload.temperature,
+                model_name=model,
+            )
         )
-    )
-    return _save(db, Summary(video_id=lesson.video_id, language=payload.language, detail_level=payload.detail_level, content=content, model_name=model))
+    return _save(db, Summary(video_id=video_id, language=payload.language, detail_level=payload.detail_level, content=content, model_name=model))
 
 
 @router.post("/marketplace/lessons/{lesson_id}/artifacts", response_model=StudyArtifactRead, status_code=status.HTTP_201_CREATED)
 def create_lesson_artifact(
     lesson_id: str,
     payload: LessonArtifactCreate,
+    response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ) -> StudyArtifact:
-    _require_lesson_access(db, current_user, lesson_id)
-    _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
-    _consume_ai_quota(db, settings, current_user)
-    lesson = _ensure_lesson_transcript(db=db, settings=settings, lesson_id=lesson_id, options=_TranscriptOptions.from_payload(payload))
-    content, model = _run_ai(
-        lambda: generate_study_artifact(
-            settings=settings,
-            chunks=lesson.video.chunks,
-            artifact_type=payload.artifact_type,
-            language=payload.language,
-            temperature=payload.temperature,
-            model_name=payload.model_name,
+    lesson = _require_lesson_access(db, current_user, lesson_id)
+    model = _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
+    if not (payload.force and _manages_course(current_user, lesson.section.course)):
+        cached = _latest_artifact(db, lesson.video_id, payload.artifact_type, payload.language, model_name=model)
+        if cached:
+            response.status_code = status.HTTP_200_OK
+            return cached
+
+    video_id, youtube_url = lesson.video_id, lesson.youtube_url
+    with _ai_slot(), _ai_budget(db, settings, current_user):
+        video_id, chunks = _transcript_for(db, settings, video_id=video_id, youtube_url=youtube_url, options=_TranscriptOptions.from_payload(payload))
+        content, model = _run_ai(
+            lambda: generate_study_artifact(
+                settings=settings,
+                chunks=chunks,
+                artifact_type=payload.artifact_type,
+                language=payload.language,
+                temperature=payload.temperature,
+                model_name=model,
+            )
         )
-    )
     return _save(
         db,
-        StudyArtifact(video_id=lesson.video_id, artifact_type=payload.artifact_type, language=payload.language, content=content, model_name=model),
+        StudyArtifact(video_id=video_id, artifact_type=payload.artifact_type, language=payload.language, content=content, model_name=model),
     )
 
 
@@ -418,10 +455,7 @@ def get_video(
     db: Session = Depends(get_db),
     _staff: User = Depends(require_staff),
 ) -> Video:
-    video = db.scalar(_video_detail_query(video_id))
-    if not video:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found.")
-    return video
+    return _require_video_detail(db, video_id)
 
 
 @router.post("/transcripts", response_model=VideoDetailRead, status_code=status.HTTP_201_CREATED)
@@ -431,70 +465,143 @@ def create_transcript(
     settings: Settings = Depends(get_settings),
     _staff: User = Depends(require_staff),
 ) -> Video:
-    return _load_or_refresh_transcript(
-        db=db,
-        settings=settings,
-        youtube_url=payload.youtube_url,
+    url = _normalized_url_or_422(payload.youtube_url)
+    video_id = _fetch_and_store_transcript(
+        db,
+        settings,
+        video_id=None,
+        youtube_url=url,
         add_video_info=payload.add_video_info,
         chunked=payload.chunked,
         options=_TranscriptOptions.from_payload(payload),
     )
+    return _require_video_detail(db, video_id)
 
 
 @router.post("/summaries", response_model=SummaryRead, status_code=status.HTTP_201_CREATED)
 def create_summary(
     payload: SummaryCreate,
+    response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     staff: User = Depends(require_staff),
 ) -> Summary:
-    _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
-    _consume_ai_quota(db, settings, staff)
-    video = _resolve_video_from_payload(
-        db=db, settings=settings, video_id=payload.video_id, youtube_url=payload.youtube_url, options=_TranscriptOptions.from_payload(payload)
-    )
-    content, model = _run_ai(
-        lambda: summarize_transcript(
-            settings=settings,
-            chunks=video.chunks,
-            language=payload.language,
-            detail_level=payload.detail_level,
-            temperature=payload.temperature,
-            model_name=payload.model_name,
+    model = _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
+    video_id, youtube_url = _resolve_video(db, video_id=payload.video_id, youtube_url=payload.youtube_url)
+    if video_id and not payload.force:
+        cached = _latest_summary(db, video_id, payload.language, detail_level=payload.detail_level, model_name=model)
+        if cached:
+            response.status_code = status.HTTP_200_OK
+            return cached
+
+    with _ai_slot(), _ai_budget(db, settings, staff):
+        options = _TranscriptOptions.from_payload(payload)
+        video_id, chunks = _transcript_for(db, settings, video_id=video_id, youtube_url=youtube_url, options=options)
+        content, model = _run_ai(
+            lambda: summarize_transcript(
+                settings=settings,
+                chunks=chunks,
+                language=payload.language,
+                detail_level=payload.detail_level,
+                temperature=payload.temperature,
+                model_name=model,
+            )
         )
-    )
-    return _save(db, Summary(video_id=video.id, language=payload.language, detail_level=payload.detail_level, content=content, model_name=model))
+    return _save(db, Summary(video_id=video_id, language=payload.language, detail_level=payload.detail_level, content=content, model_name=model))
 
 
 @router.post("/study-artifacts", response_model=StudyArtifactRead, status_code=status.HTTP_201_CREATED)
 def create_study_artifact(
     payload: StudyArtifactCreate,
+    response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     staff: User = Depends(require_staff),
 ) -> StudyArtifact:
-    _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
-    _consume_ai_quota(db, settings, staff)
-    video = _resolve_video_from_payload(
-        db=db, settings=settings, video_id=payload.video_id, youtube_url=payload.youtube_url, options=_TranscriptOptions.from_payload(payload)
-    )
-    content, model = _run_ai(
-        lambda: generate_study_artifact(
-            settings=settings,
-            chunks=video.chunks,
-            artifact_type=payload.artifact_type,
-            language=payload.language,
-            temperature=payload.temperature,
-            model_name=payload.model_name,
+    model = _run_ai(lambda: ensure_provider_ready(settings, payload.model_name))
+    video_id, youtube_url = _resolve_video(db, video_id=payload.video_id, youtube_url=payload.youtube_url)
+    if video_id and not payload.force:
+        cached = _latest_artifact(db, video_id, payload.artifact_type, payload.language, model_name=model)
+        if cached:
+            response.status_code = status.HTTP_200_OK
+            return cached
+
+    with _ai_slot(), _ai_budget(db, settings, staff):
+        options = _TranscriptOptions.from_payload(payload)
+        video_id, chunks = _transcript_for(db, settings, video_id=video_id, youtube_url=youtube_url, options=options)
+        content, model = _run_ai(
+            lambda: generate_study_artifact(
+                settings=settings,
+                chunks=chunks,
+                artifact_type=payload.artifact_type,
+                language=payload.language,
+                temperature=payload.temperature,
+                model_name=model,
+            )
         )
-    )
     return _save(
         db,
-        StudyArtifact(video_id=video.id, artifact_type=payload.artifact_type, language=payload.language, content=content, model_name=model),
+        StudyArtifact(video_id=video_id, artifact_type=payload.artifact_type, language=payload.language, content=content, model_name=model),
     )
 
 
-# --- Helpers ----------------------------------------------------------------------------
+# --- AI helpers -------------------------------------------------------------------------
+
+# AI generations running at once in this process. Each one waits on Hugging Face for a long time,
+# so without a cap a burst would take every worker thread and the whole API would stall.
+_ai_slots = threading.BoundedSemaphore(get_settings().ai_max_parallel_requests)
+
+
+@contextmanager
+def _ai_slot() -> Iterator[None]:
+    if not _ai_slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The AI is busy with other requests. Try again in a minute.",
+            headers={"Retry-After": "30"},
+        )
+    try:
+        yield
+    finally:
+        _ai_slots.release()
+
+
+@contextmanager
+def _ai_budget(db: Session, settings: Settings, user: User) -> Iterator[None]:
+    """Count one AI request against the user's and the server's hourly limits.
+
+    The request is given back when the work fails (transcript unavailable, Hugging Face error), so
+    users are only charged for results they get.
+    """
+    events: list[str] = []
+    try:
+        if user.role != "admin":
+            events.append(
+                rate_limit.consume(
+                    db,
+                    bucket="ai",
+                    key=user.id,
+                    limit=settings.ai_requests_per_hour,
+                    window=timedelta(hours=1),
+                    message=f"AI limit reached ({settings.ai_requests_per_hour} requests per hour). Try again later.",
+                )
+            )
+        events.append(
+            rate_limit.consume(
+                db,
+                bucket="ai-global",
+                key="all",
+                limit=settings.ai_global_requests_per_hour,
+                window=timedelta(hours=1),
+                message="The AI study tools have reached their hourly limit. Try again later.",
+            )
+        )
+        yield
+    except BaseException:
+        db.rollback()
+        for event_id in events:
+            rate_limit.release(db, event_id)
+        raise
 
 
 def _run_ai(call: Callable[[], T]) -> T:
@@ -508,24 +615,14 @@ def _run_ai(call: Callable[[], T]) -> T:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
-def _consume_ai_quota(db: Session, settings: Settings, user: User) -> None:
-    if user.role == "admin":
-        return
-    rate_limit.consume(
-        db,
-        bucket="ai",
-        key=user.id,
-        limit=settings.ai_requests_per_hour,
-        window=timedelta(hours=1),
-        message=f"AI limit reached ({settings.ai_requests_per_hour} requests per hour). Try again later.",
-    )
-
-
 def _save(db: Session, item: T) -> T:
     db.add(item)
     db.commit()
     db.refresh(item)
     return item
+
+
+# --- Transcript helpers -----------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,9 +635,18 @@ class _TranscriptOptions:
     def from_payload(cls, payload: _HasTranscriptOptions) -> _TranscriptOptions:
         return cls(payload.chunk_size_seconds, tuple(payload.preferred_languages), payload.translate_to)
 
-    def accepts(self, video: Video) -> bool:
-        """True when the stored transcript can be reused (it is in the requested translation, if any)."""
-        return bool(video.chunks) and (not self.translate_to or video.language == self.translate_to)
+    def pick(self, chunks: list[TranscriptChunk]) -> list[TranscriptChunk]:
+        """The stored chunks to use: one language, chosen from the request. Empty when none fit."""
+        by_language: dict[str, list[TranscriptChunk]] = {}
+        for chunk in sorted(chunks, key=lambda item: item.chunk_index):
+            by_language.setdefault(chunk.language or "", []).append(chunk)
+        if self.translate_to:
+            return by_language.get(self.translate_to, [])
+        for language in self.preferred_languages:
+            if by_language.get(language):
+                return by_language[language]
+        # Any stored original track is fine; asking YouTube again would return the same one.
+        return next(iter(by_language.values()), [])
 
 
 class _HasTranscriptOptions(Protocol):
@@ -549,47 +655,53 @@ class _HasTranscriptOptions(Protocol):
     translate_to: str | None
 
 
-def _resolve_video_from_payload(
-    *,
+def _transcript_for(
     db: Session,
     settings: Settings,
+    *,
     video_id: str | None,
-    youtube_url: str | None,
+    youtube_url: str,
     options: _TranscriptOptions,
-) -> Video:
-    if video_id:
-        video = db.scalar(_video_detail_query(video_id))
-        if not video:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found.")
-    elif youtube_url:
-        url = _normalized_url_or_422(youtube_url)
-        video = db.scalar(select(Video).where(Video.source_url == url).options(selectinload(Video.chunks)))
-        if not video or not options.accepts(video):
-            video = _load_or_refresh_transcript(db=db, settings=settings, youtube_url=url, add_video_info=False, chunked=True, options=options)
-    else:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Provide either video_id or youtube_url.")
+) -> tuple[str, list[TranscriptText]]:
+    """(video id, transcript chunks in the requested language), fetched from YouTube only when not stored yet.
 
-    if not video.chunks:
+    Returns plain copies and ends the database transaction, so no connection is held while the
+    caller waits on Hugging Face.
+    """
+    chunks = options.pick(_stored_chunks(db, video_id)) if video_id else []
+    if not chunks:
+        video_id = _fetch_and_store_transcript(
+            db, settings, video_id=video_id, youtube_url=youtube_url, add_video_info=False, chunked=True, options=options
+        )
+        chunks = options.pick(_stored_chunks(db, video_id))
+    if not chunks:
+        db.rollback()
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Video has no transcript chunks.")
-    return video
+    texts = snapshot_chunks(chunks)
+    db.commit()
+    return video_id, texts
 
 
-def _normalized_url_or_422(youtube_url: str) -> str:
-    try:
-        return normalize_youtube_url(youtube_url)
-    except InvalidYouTubeUrlError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+def _stored_chunks(db: Session, video_id: str) -> list[TranscriptChunk]:
+    return list(db.scalars(select(TranscriptChunk).where(TranscriptChunk.video_id == video_id)).all())
 
 
-def _load_or_refresh_transcript(
-    *,
+def _fetch_and_store_transcript(
     db: Session,
     settings: Settings,
+    *,
+    video_id: str | None,
     youtube_url: str,
     add_video_info: bool,
     chunked: bool,
     options: _TranscriptOptions,
-) -> Video:
+) -> str:
+    """Download a transcript and store it as one language of the video. Returns the video id.
+
+    Other languages of the same video are kept, so learners asking for different translations do
+    not overwrite each other's transcript.
+    """
+    db.commit()  # no transaction stays open while YouTube answers
     try:
         loaded = load_transcript(
             youtube_url,
@@ -599,51 +711,81 @@ def _load_or_refresh_transcript(
             preferred_languages=options.preferred_languages,
             translate_to=options.translate_to,
             proxy_url=settings.youtube_proxy_url,
+            timeout_seconds=settings.youtube_timeout_seconds,
         )
     except (InvalidYouTubeUrlError, TranscriptUnavailableError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
-    video = db.scalar(select(Video).where(Video.source_url == loaded.source_url))
-    if video:
-        db.execute(delete(TranscriptChunk).where(TranscriptChunk.video_id == video.id))
-        video.title = loaded.title or video.title
-        video.channel = loaded.channel or video.channel
-        video.duration_seconds = loaded.duration_seconds or video.duration_seconds
-        video.language = loaded.language or video.language
-        video.transcript_status = "loaded"
-    else:
-        video = Video(
-            source_url=loaded.source_url,
-            title=loaded.title,
-            channel=loaded.channel,
-            duration_seconds=loaded.duration_seconds,
-            language=loaded.language,
-            transcript_status="loaded",
-        )
-        db.add(video)
-        db.flush()
+    language = loaded.language or ""
+    for attempt in range(2):
+        try:
+            video = _lock_video(db, video_id=video_id, source_url=loaded.source_url) or _create_video(db, loaded)
+            video.title = loaded.title or video.title
+            video.channel = loaded.channel or video.channel
+            video.duration_seconds = loaded.duration_seconds or video.duration_seconds
+            video.language = video.language or loaded.language
+            video.transcript_status = "loaded"
+            db.execute(delete(TranscriptChunk).where(TranscriptChunk.video_id == video.id, TranscriptChunk.language == language))
+            for chunk in loaded.chunks:
+                db.add(TranscriptChunk(video_id=video.id, language=language, **chunk))
+            db.commit()
+            return video.id
+        except IntegrityError:
+            # Another request stored the same video or transcript at the same moment; use theirs.
+            db.rollback()
+            if attempt:
+                raise
+    raise AssertionError("unreachable")
 
-    for chunk in loaded.chunks:
-        db.add(TranscriptChunk(video_id=video.id, **chunk))
 
-    db.commit()
-    db.expire_all()
-    video = db.scalar(_video_detail_query(video.id))
-    if not video:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Transcript was saved but could not be reloaded.")
+def _lock_video(db: Session, *, video_id: str | None, source_url: str) -> Video | None:
+    query = select(Video).where(Video.id == video_id) if video_id else select(Video).where(Video.source_url == source_url)
+    return db.scalar(query.with_for_update())
+
+
+def _create_video(db: Session, loaded: LoadedTranscript) -> Video:
+    video = Video(source_url=loaded.source_url, language=loaded.language, transcript_status="loaded")
+    db.add(video)
+    db.flush()
     return video
 
 
-def _video_detail_query(video_id: str):
-    return (
+def _resolve_video(db: Session, *, video_id: str | None, youtube_url: str | None) -> tuple[str | None, str]:
+    """(stored video id or None, YouTube URL) for the staff tools."""
+    if video_id:
+        video = db.get(Video, video_id)
+        if not video:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found.")
+        return video.id, video.source_url
+    if youtube_url:
+        url = _normalized_url_or_422(youtube_url)
+        return _video_id_for_url(db, url), url
+    raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Provide either video_id or youtube_url.")
+
+
+def _video_id_for_url(db: Session, url: str) -> str | None:
+    return db.scalar(select(Video.id).where(Video.source_url == url))
+
+
+def _normalized_url_or_422(youtube_url: str) -> str:
+    try:
+        return normalize_youtube_url(youtube_url)
+    except InvalidYouTubeUrlError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+
+def _require_video_detail(db: Session, video_id: str) -> Video:
+    video = db.scalar(
         select(Video)
         .where(Video.id == video_id)
-        .options(
-            selectinload(Video.chunks),
-            selectinload(Video.summaries),
-            selectinload(Video.study_artifacts),
-        )
+        .options(selectinload(Video.chunks), selectinload(Video.summaries), selectinload(Video.study_artifacts))
     )
+    if not video:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found.")
+    return video
+
+
+# --- Query helpers ----------------------------------------------------------------------
 
 
 def _course_detail_query(course_id: str):
@@ -658,28 +800,43 @@ def _course_detail_query(course_id: str):
 
 
 def _lesson_detail_query(lesson_id: str):
+    # Transcript chunks are not loaded here: access checks and progress do not need them.
     return (
         select(Lesson)
         .where(Lesson.id == lesson_id)
-        .options(
-            selectinload(Lesson.video).selectinload(Video.chunks),
-            selectinload(Lesson.section).selectinload(CourseSection.course).selectinload(Course.sections).selectinload(CourseSection.lessons),
-        )
+        .options(selectinload(Lesson.section).selectinload(CourseSection.course).selectinload(Course.sections).selectinload(CourseSection.lessons))
     )
 
 
-def _latest_artifact(db: Session, video_id: str, artifact_type: str, language: str) -> StudyArtifact | None:
-    return db.scalar(
-        select(StudyArtifact)
-        .where(StudyArtifact.video_id == video_id, StudyArtifact.artifact_type == artifact_type, StudyArtifact.language == language)
-        .order_by(StudyArtifact.created_at.desc())
-        .limit(1)
+def _latest_summary(
+    db: Session, video_id: str, language: str, *, detail_level: str | None = None, model_name: str | None = None
+) -> Summary | None:
+    query = select(Summary).where(Summary.video_id == video_id, Summary.language == language)
+    if detail_level:
+        query = query.where(Summary.detail_level == detail_level)
+    if model_name:
+        query = query.where(Summary.model_name == model_name)
+    return db.scalar(query.order_by(Summary.created_at.desc()).limit(1))
+
+
+def _latest_artifact(db: Session, video_id: str, artifact_type: str, language: str, *, model_name: str | None = None) -> StudyArtifact | None:
+    query = select(StudyArtifact).where(
+        StudyArtifact.video_id == video_id, StudyArtifact.artifact_type == artifact_type, StudyArtifact.language == language
     )
+    if model_name:
+        query = query.where(StudyArtifact.model_name == model_name)
+    return db.scalar(query.order_by(StudyArtifact.created_at.desc()).limit(1))
 
 
 def _like_pattern(value: str) -> str:
     escaped = value.strip().replace("/", "//").replace("%", "/%").replace("_", "/_")
     return f"%{escaped}%"
+
+
+def _client_ip(request: Request) -> str:
+    # Behind a reverse proxy this is the real client only when uvicorn trusts the proxy
+    # (FORWARDED_ALLOW_IPS); see the README.
+    return request.client.host if request.client else "unknown"
 
 
 def _enrollment_map(db: Session, user_id: str | None) -> dict[str, Enrollment]:
@@ -689,8 +846,9 @@ def _enrollment_map(db: Session, user_id: str | None) -> dict[str, Enrollment]:
     return {enrollment.course_id: enrollment for enrollment in enrollments}
 
 
-def _find_enrollment(db: Session, *, user_id: str, course_id: str) -> Enrollment | None:
-    return db.scalar(select(Enrollment).where(Enrollment.user_id == user_id, Enrollment.course_id == course_id))
+def _find_enrollment(db: Session, *, user_id: str, course_id: str, for_update: bool = False) -> Enrollment | None:
+    query = select(Enrollment).where(Enrollment.user_id == user_id, Enrollment.course_id == course_id)
+    return db.scalar(query.with_for_update() if for_update else query)
 
 
 def _manages_course(user: User, course: Course) -> bool:
@@ -764,19 +922,3 @@ def _calculate_course_progress(db: Session, *, user_id: str, course: Course) -> 
         )
     )
     return round((completed_count or 0) / len(lesson_ids) * 100, 2)
-
-
-def _ensure_lesson_transcript(*, db: Session, settings: Settings, lesson_id: str, options: _TranscriptOptions) -> Lesson:
-    lesson = db.scalar(_lesson_detail_query(lesson_id))
-    if not lesson:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lesson not found.")
-
-    if options.accepts(lesson.video):
-        return lesson
-
-    _load_or_refresh_transcript(db=db, settings=settings, youtube_url=lesson.youtube_url, add_video_info=False, chunked=True, options=options)
-    db.expire_all()
-    refreshed_lesson = db.scalar(_lesson_detail_query(lesson_id))
-    if not refreshed_lesson or not refreshed_lesson.video.chunks:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Lesson transcript could not be loaded.")
-    return refreshed_lesson

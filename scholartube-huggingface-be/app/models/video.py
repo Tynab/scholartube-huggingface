@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base
@@ -52,10 +52,16 @@ class Video(Base):
 
 
 class TranscriptChunk(Base):
+    """One time window of a video's transcript in one language (original or translated)."""
+
     __tablename__ = "transcript_chunks"
+    __table_args__ = (UniqueConstraint("video_id", "language", "chunk_index", name="uq_transcript_chunks_video_language_index"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     video_id: Mapped[str] = mapped_column(ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Language code of this transcript ("" when YouTube did not say). A video keeps one transcript
+    # per language, so a translation never replaces another learner's original transcript.
+    language: Mapped[str] = mapped_column(String(32), nullable=False, default="", server_default="")
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     start_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     end_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)

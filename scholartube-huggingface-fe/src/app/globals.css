@@ -496,7 +496,12 @@ select:focus {
   line-height: 1.3;
 }
 
-.courseCard p {
+.courseCardBody {
+  display: block;
+  min-width: 0;
+}
+
+.courseCard .courseSubtitle {
   display: -webkit-box;
   margin: 5px 0 8px;
   overflow: hidden;
@@ -526,6 +531,7 @@ select:focus {
 }
 
 .progressTrack {
+  display: block;
   width: 100%;
   height: 7px;
   border-radius: 999px;
@@ -613,6 +619,7 @@ select:focus {
 }
 
 .playerFrame {
+  margin: 0;
   width: 100%;
   aspect-ratio: 16 / 9;
   overflow: hidden;
@@ -950,4 +957,35 @@ select:focus {
 
 .lessonItem.locked span {
   opacity: 0.8;
+}
+
+.courseList > .secondaryButton {
+  width: 100%;
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.cancelButton {
+  margin-bottom: 10px;
+}
+
+.splash {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  color: var(--muted);
+  gap: 10px;
+}
+
+.adminPanel table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.adminPanel th,
+.adminPanel td {
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
 }

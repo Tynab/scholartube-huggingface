@@ -12,10 +12,8 @@ updates:
       npm-security:
         applies-to: security-updates
         patterns: ["*"]
-    ignore:
-      # Major upgrades (Next.js 16, TypeScript 7, ESLint 10, ...) need a planned migration.
-      - dependency-name: "*"
-        update-types: [version-update:semver-major]
+    # Major versions are proposed too (one PR each, outside the groups above), so that tooling
+    # such as eslint-config-next keeps pace with Next.js. Review them with the changelog.
 
   - package-ecosystem: pip
     directory: /scholartube-huggingface-be

@@ -189,6 +189,7 @@ def test_enroll_and_complete_lesson_updates_progress(client: TestClient, fresh_s
     enrollment = client.post("/api/marketplace/enrollments", json={"user_id": user_id, "course_id": detail["id"]}, headers=headers)
     assert enrollment.status_code == 201, enrollment.text
     again = client.post("/api/marketplace/enrollments", json={"user_id": user_id, "course_id": detail["id"]}, headers=headers)
+    assert again.status_code == 200
     assert again.json()["id"] == enrollment.json()["id"]
 
     refreshed = client.get(f"/api/marketplace/courses/{detail['id']}", headers=headers).json()
@@ -206,6 +207,14 @@ def test_enroll_and_complete_lesson_updates_progress(client: TestClient, fresh_s
     assert body["status"] == "completed"
     assert body["completed_at"] is not None
     assert body["course_progress_percent"] == round(1 / len(lessons) * 100, 2)
+
+    # A completed lesson is not reset by a later partial update.
+    later = client.post(
+        "/api/marketplace/progress",
+        json={"user_id": user_id, "lesson_id": lessons[0]["id"], "completed": False, "progress_percent": 10},
+        headers=headers,
+    )
+    assert later.json()["status"] == "completed"
 
 
 def test_ai_rejects_unknown_model_and_missing_key(client: TestClient, fresh_student: dict) -> None:
