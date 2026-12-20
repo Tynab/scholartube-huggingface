@@ -22,9 +22,9 @@ export function Metric({ icon, label, value }: { icon: ReactNode; label: string;
 export function ProgressBar({ value }: { value: number }) {
   const clamped = Math.min(100, Math.max(0, value));
   return (
-    <div className="progressTrack" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={clamped} aria-label="Course progress">
+    <span className="progressTrack" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={clamped} aria-label="Course progress">
       <span style={{ width: `${clamped}%` }} />
-    </div>
+    </span>
   );
 }
 

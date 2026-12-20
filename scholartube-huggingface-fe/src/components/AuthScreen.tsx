@@ -63,16 +63,15 @@ export function AuthScreen({ busy, error, onLogin, onRegister }: AuthScreenProps
           </div>
 
           <form className="authBox authBoxLarge" onSubmit={(event) => void handleSubmit(event)}>
-            <div className="authModeRow" role="tablist" aria-label="Account mode">
-              <button className={mode === "login" ? "active" : ""} type="button" role="tab" aria-selected={mode === "login"} onClick={() => setMode("login")}>
+            <div className="authModeRow" role="group" aria-label="Account mode">
+              <button className={mode === "login" ? "active" : ""} type="button" aria-pressed={mode === "login"} onClick={() => setMode("login")}>
                 <LogIn size={15} />
                 Login
               </button>
               <button
                 className={mode === "register" ? "active" : ""}
                 type="button"
-                role="tab"
-                aria-selected={mode === "register"}
+                aria-pressed={mode === "register"}
                 onClick={() => setMode("register")}
               >
                 <UserPlus size={15} />

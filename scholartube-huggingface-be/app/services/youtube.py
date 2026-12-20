@@ -79,6 +79,7 @@ def load_transcript(
     preferred_languages: Sequence[str] | None = None,
     translate_to: str | None = None,
     proxy_url: str | None = None,
+    timeout_seconds: float = 20,
 ) -> LoadedTranscript:
     """Fetch a transcript, trying `preferred_languages` in order, then any available track.
 
@@ -87,7 +88,9 @@ def load_transcript(
     video_id = extract_video_id(youtube_url)
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     languages = list(preferred_languages or DEFAULT_LANGUAGES)
-    snippets, language = _fetch_snippets(video_id, languages=languages, translate_to=translate_to, proxy_url=proxy_url)
+    snippets, language = _fetch_snippets(
+        video_id, languages=languages, translate_to=translate_to, proxy_url=proxy_url, timeout_seconds=timeout_seconds
+    )
     if not snippets:
         raise TranscriptUnavailableError("This video has an empty transcript.")
 
@@ -141,6 +144,7 @@ def _fetch_snippets(
     languages: list[str],
     translate_to: str | None,
     proxy_url: str | None,
+    timeout_seconds: float = 20,
 ) -> tuple[list[_Snippet], str | None]:
     from youtube_transcript_api import (
         CouldNotRetrieveTranscript,
@@ -155,7 +159,7 @@ def _fetch_snippets(
     from youtube_transcript_api.proxies import GenericProxyConfig
 
     proxy_config = GenericProxyConfig(http_url=proxy_url, https_url=proxy_url) if proxy_url else None
-    api = YouTubeTranscriptApi(proxy_config=proxy_config)
+    api = YouTubeTranscriptApi(proxy_config=proxy_config, http_client=_session_with_timeout(timeout_seconds))
     try:
         transcript_list = api.list(video_id)
         try:
@@ -190,6 +194,18 @@ def _fetch_snippets(
     except Exception as exc:
         logger.exception("Unexpected error while fetching transcript for %s", video_id)
         raise TranscriptUnavailableError("The transcript for this video could not be retrieved.") from exc
+
+
+def _session_with_timeout(timeout_seconds: float):
+    """A requests session whose calls time out (requests has no default timeout)."""
+    import requests
+
+    class _TimeoutSession(requests.Session):
+        def request(self, *args: Any, **kwargs: Any) -> requests.Response:
+            kwargs.setdefault("timeout", timeout_seconds)
+            return super().request(*args, **kwargs)
+
+    return _TimeoutSession()
 
 
 def _iter_snippets(fetched: Iterable[_Snippet]) -> Iterable[_Snippet]:

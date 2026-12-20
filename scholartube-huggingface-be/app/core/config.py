@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import logging
+import secrets
 from functools import lru_cache
 from typing import Any
 from urllib.parse import quote_plus
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LOCAL_ENVIRONMENTS = {"development", "dev", "local", "test"}
 INSECURE_SECRET_KEYS = {"", "dev-scholar-tube-edu-change-me", "change-me-in-production"}
 MIN_SECRET_KEY_LENGTH = 32
+
+logger = logging.getLogger(__name__)
 
 
 def _split_csv(value: str | None) -> list[str]:
@@ -20,7 +24,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True)
 
     app_name: str = Field(default="ScholarTube Edu — Hugging Face", alias="APP_NAME")
-    environment: str = Field(default="development", alias="ENVIRONMENT")
+    # Production unless told otherwise: a forgotten ENVIRONMENT must not turn on demo accounts or a
+    # placeholder SECRET_KEY. Local setups set ENVIRONMENT=development (see .env.example).
+    environment: str = Field(default="production", alias="ENVIRONMENT")
     backend_cors_origins: str = Field(
         default="http://localhost:3000,http://127.0.0.1:3000",
         alias="BACKEND_CORS_ORIGINS",
@@ -35,7 +41,14 @@ class Settings(BaseSettings):
 
     login_max_attempts: int = Field(default=10, ge=1, alias="LOGIN_MAX_ATTEMPTS")
     login_window_minutes: int = Field(default=15, ge=1, alias="LOGIN_WINDOW_MINUTES")
+    # Failed sign-ins per client IP across all emails (password spraying).
+    login_max_attempts_per_ip: int = Field(default=50, ge=1, alias="LOGIN_MAX_ATTEMPTS_PER_IP")
+    register_max_per_hour: int = Field(default=10, ge=1, alias="REGISTER_MAX_PER_HOUR")
     ai_requests_per_hour: int = Field(default=30, ge=1, alias="AI_REQUESTS_PER_HOUR")
+    # Budget for the whole server, so many accounts together cannot run up the Hugging Face bill.
+    ai_global_requests_per_hour: int = Field(default=300, ge=1, alias="AI_GLOBAL_REQUESTS_PER_HOUR")
+    # AI generations running at the same time in one API process; more get 503 "busy".
+    ai_max_parallel_requests: int = Field(default=4, ge=1, le=64, alias="AI_MAX_PARALLEL_REQUESTS")
 
     # Hugging Face is the only AI provider in this edition.
     hf_token: str | None = Field(default=None, alias="HF_TOKEN")
@@ -45,6 +58,10 @@ class Settings(BaseSettings):
     hf_allowed_models: str = Field(default="", alias="HF_ALLOWED_MODELS")
     hf_inference_provider: str = Field(default="auto", alias="HF_INFERENCE_PROVIDER")
     hf_max_tokens: int = Field(default=1200, ge=128, le=8192, alias="HF_MAX_TOKENS")
+    # The last step writes the whole summary or study artifact, so it gets more room.
+    hf_final_max_tokens: int = Field(default=4096, ge=256, le=32768, alias="HF_FINAL_MAX_TOKENS")
+    # Largest transcript text sent in one map call (characters); keeps prompts inside the context window.
+    hf_max_group_chars: int = Field(default=24_000, ge=2_000, le=200_000, alias="HF_MAX_GROUP_CHARS")
     hf_timeout_seconds: float = Field(default=120, gt=0, le=600, alias="HF_TIMEOUT_SECONDS")
     hf_reduce_batch_size: int = Field(default=8, ge=2, le=20, alias="HF_REDUCE_BATCH_SIZE")
     # Upper bound on first-pass (map) calls per request. Longer transcripts are merged into this
@@ -53,6 +70,11 @@ class Settings(BaseSettings):
     hf_max_concurrency: int = Field(default=4, ge=1, le=16, alias="HF_MAX_CONCURRENCY")
 
     youtube_proxy_url: str | None = Field(default=None, alias="YOUTUBE_PROXY_URL")
+    youtube_timeout_seconds: float = Field(default=20, gt=0, le=120, alias="YOUTUBE_TIMEOUT_SECONDS")
+
+    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    # Interactive API docs (/docs, /openapi.json). Default: on in local environments only.
+    enable_api_docs: bool | None = Field(default=None, alias="ENABLE_API_DOCS")
 
     database_url: str | None = Field(default=None, alias="DATABASE_URL")
     db_host: str | None = Field(default=None, alias="DB_HOST")
@@ -63,9 +85,31 @@ class Settings(BaseSettings):
     db_ssl_mode: str | None = Field(default=None, alias="DB_SSL_MODE")
     sqlite_path: str = Field(default="./scholartube.db", alias="SQLITE_PATH")
 
+    _ephemeral_secret: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="after")
+    def _replace_placeholder_secret_locally(self) -> Settings:
+        """In local environments a placeholder SECRET_KEY becomes a random per-process key.
+
+        Nobody can then sign tokens with the key published in this repository; sessions simply end
+        when the server restarts. Outside local environments `validate_runtime` refuses to start.
+        """
+        if self.is_local_environment and self.secret_key in INSECURE_SECRET_KEYS:
+            self.secret_key = secrets.token_urlsafe(48)
+            self._ephemeral_secret = True
+        return self
+
     @property
     def is_local_environment(self) -> bool:
         return self.environment.strip().lower() in LOCAL_ENVIRONMENTS
+
+    @property
+    def secret_key_is_ephemeral(self) -> bool:
+        return self._ephemeral_secret
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        return self.is_local_environment if self.enable_api_docs is None else self.enable_api_docs
 
     @property
     def should_seed_demo_data(self) -> bool:

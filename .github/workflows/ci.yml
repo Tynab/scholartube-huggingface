@@ -16,11 +16,14 @@ jobs:
   frontend:
     name: Frontend (scholartube-huggingface-fe)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: scholartube-huggingface-fe
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -35,6 +38,7 @@ jobs:
   backend:
     name: Backend (scholartube-huggingface-be, ${{ matrix.database }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -60,6 +64,8 @@ jobs:
       TEST_DATABASE_URL: ${{ matrix.database == 'postgres' && 'postgresql+psycopg://scholartube:scholartube@localhost:5432/scholartube_test' || '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -80,13 +86,34 @@ jobs:
   docker:
     name: Docker images
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Build frontend image
         run: docker build --tag scholartube-huggingface-fe:ci scholartube-huggingface-fe
       - name: Build backend image
         run: docker build --target runtime --tag scholartube-huggingface-be:ci scholartube-huggingface-be
-      - name: Run backend tests in the test image
+      - name: Build backend test image
+        run: docker build --target test --tag scholartube-huggingface-be:test scholartube-huggingface-be
+      - name: Start both images and wait until they are healthy
         run: |
-          docker build --target test --tag scholartube-huggingface-be:test scholartube-huggingface-be
-          docker run --rm scholartube-huggingface-be:test
+          docker run --detach --name be-smoke -p 8000:8000 \
+            -e SECRET_KEY="$(openssl rand -hex 32)" scholartube-huggingface-be:ci
+          docker run --detach --name fe-smoke -p 3000:3000 scholartube-huggingface-fe:ci
+          for name in be-smoke fe-smoke; do
+            for attempt in $(seq 1 30); do
+              state="$(docker inspect --format '{{.State.Health.Status}}' "$name")"
+              [ "$state" = healthy ] && break
+              [ "$attempt" = 30 ] && { docker logs "$name"; echo "$name is $state"; exit 1; }
+              sleep 3
+            done
+          done
+          curl --fail --silent http://localhost:8000/api/health
+          # Production defaults: no API docs, and the frontend sends a Content-Security-Policy.
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://localhost:8000/docs)" = 404
+          curl --fail --silent --dump-header - --output /dev/null http://localhost:3000/ | grep -i '^content-security-policy:'
+      - name: Container logs
+        if: always()
+        run: docker logs be-smoke || true

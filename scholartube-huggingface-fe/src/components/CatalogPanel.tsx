@@ -1,4 +1,4 @@
-import { BookOpen, Lock, Search, Star } from "lucide-react";
+import { BookOpen, Loader2, Lock, Search, Star } from "lucide-react";
 
 import { ProgressBar } from "@/components/ui";
 import { formatCurrency } from "@/lib/format";
@@ -14,9 +14,23 @@ interface CatalogPanelProps {
   onCategoryChange: (category: string) => void;
   onQueryChange: (query: string) => void;
   onSelectCourse: (courseId: string) => void;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
 }
 
-export function CatalogPanel({ courses, selectedCourseId, category, query, onCategoryChange, onQueryChange, onSelectCourse }: CatalogPanelProps) {
+export function CatalogPanel({
+  courses,
+  selectedCourseId,
+  category,
+  query,
+  onCategoryChange,
+  onQueryChange,
+  onSelectCourse,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+}: CatalogPanelProps) {
   return (
     <aside className="panel catalogPanel">
       <div className="panelHeader compact">
@@ -60,21 +74,27 @@ export function CatalogPanel({ courses, selectedCourseId, category, query, onCat
             {/* Thumbnails come from arbitrary hosts, so a plain <img> avoids next/image remote config. */}
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src={course.thumbnail_url} alt="" loading="lazy" />
-            <div>
+            <span className="courseCardBody">
               <strong>{course.title}</strong>
-              <p>{course.subtitle}</p>
-              <div className="courseMeta">
+              <span className="courseSubtitle">{course.subtitle}</span>
+              <span className="courseMeta">
                 <span>
                   <Star size={13} /> {course.rating}
                 </span>
                 <span>{formatCurrency(course.price)}</span>
                 <span>{course.lesson_count} lessons</span>
                 {course.enrolled ? null : <Lock size={13} aria-label="Not enrolled" />}
-              </div>
+              </span>
               {course.enrolled ? <ProgressBar value={course.progress_percent} /> : null}
-            </div>
+            </span>
           </button>
         ))}
+        {hasMore ? (
+          <button className="secondaryButton" type="button" onClick={onLoadMore} disabled={loadingMore}>
+            {loadingMore ? <Loader2 className="spin" size={16} /> : null}
+            Load more courses
+          </button>
+        ) : null}
       </div>
     </aside>
   );

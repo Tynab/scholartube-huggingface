@@ -51,7 +51,7 @@ export function LearningPanel({
           <span>{course?.instructor.name}</span>
           <button className="primaryButton" type="button" onClick={onEnroll} disabled={!canEnroll || disabled || course?.enrolled}>
             {enrolling ? <Loader2 className="spin" size={18} /> : <GraduationCap size={18} />}
-            {course?.enrolled ? "Enrolled" : "Enroll"}
+            {course?.enrolled ? "Enrolled" : canEnroll ? "Enroll" : "Full access"}
           </button>
         </div>
       </div>

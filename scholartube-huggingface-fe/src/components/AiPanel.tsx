@@ -1,20 +1,25 @@
-import { BookOpen, Brain, Loader2, Sparkles } from "lucide-react";
+import { BookOpen, Brain, Loader2, Sparkles, X } from "lucide-react";
 
+import { AdminPanel } from "@/components/AdminPanel";
 import { StudyBlock } from "@/components/ui";
 import { artifactEntries } from "@/lib/artifacts";
 import {
+  OUTPUT_LANGUAGES,
   TRANSCRIPT_PRIORITIES,
   TRANSLATION_TARGETS,
   type TranscriptPriority,
   type TranslationTarget,
 } from "@/lib/transcript";
-import type { StudyArtifactRead, SummaryRead, SystemStatusRead, UserRead } from "@/types/api";
+import type { Language, StudyArtifactRead, SummaryRead, SystemStatusRead, UserRead } from "@/types/api";
 
 export type AiAction = "summary" | "concepts" | "flashcards";
 
 interface AiPanelProps {
   user: UserRead;
+  token: string;
   systemStatus: SystemStatusRead | null;
+  outputLanguage: Language;
+  onOutputLanguageChange: (language: Language) => void;
   transcriptPriority: TranscriptPriority;
   onTranscriptPriorityChange: (priority: TranscriptPriority) => void;
   translationTarget: TranslationTarget;
@@ -24,14 +29,19 @@ interface AiPanelProps {
   flashcards: StudyArtifactRead | null;
   running: AiAction | null;
   disabled: boolean;
+  disabledReason: string | null;
   managedCourseCount: number;
   onSummary: () => void;
   onArtifact: (kind: "key_concepts" | "flashcards") => void;
+  onCancel: () => void;
 }
 
 export function AiPanel({
   user,
+  token,
   systemStatus,
+  outputLanguage,
+  onOutputLanguageChange,
   transcriptPriority,
   onTranscriptPriorityChange,
   translationTarget,
@@ -41,10 +51,14 @@ export function AiPanel({
   flashcards,
   running,
   disabled,
+  disabledReason,
   managedCourseCount,
   onSummary,
   onArtifact,
+  onCancel,
 }: AiPanelProps) {
+  const locked = disabled || running !== null;
+
   return (
     <aside className="panel aiPanel">
       <div className="panelHeader compact">
@@ -56,24 +70,41 @@ export function AiPanel({
       </div>
 
       <div className="aiActions">
-        <button className="secondaryButton" type="button" onClick={onSummary} disabled={disabled}>
+        <button className="secondaryButton" type="button" onClick={onSummary} disabled={locked}>
           {running === "summary" ? <Loader2 className="spin" size={18} /> : <Sparkles size={18} />}
           Summary
         </button>
-        <button className="secondaryButton" type="button" onClick={() => onArtifact("key_concepts")} disabled={disabled}>
+        <button className="secondaryButton" type="button" onClick={() => onArtifact("key_concepts")} disabled={locked}>
           {running === "concepts" ? <Loader2 className="spin" size={18} /> : <Brain size={18} />}
           Concepts
         </button>
-        <button className="secondaryButton" type="button" onClick={() => onArtifact("flashcards")} disabled={disabled}>
+        <button className="secondaryButton" type="button" onClick={() => onArtifact("flashcards")} disabled={locked}>
           {running === "flashcards" ? <Loader2 className="spin" size={18} /> : <BookOpen size={18} />}
           Flashcards
         </button>
       </div>
+      {running ? (
+        <button className="secondaryButton fit cancelButton" type="button" onClick={onCancel}>
+          <X size={16} />
+          Cancel
+        </button>
+      ) : null}
+      {disabledReason ? <p className="modelHint">{disabledReason}</p> : null}
 
       <div className="providerBox">
         <span>AI provider</span>
         <strong>Hugging Face</strong>
       </div>
+      <label className="providerBox">
+        <span>Study material language</span>
+        <select value={outputLanguage} onChange={(event) => onOutputLanguageChange(event.target.value as Language)} disabled={running !== null}>
+          {OUTPUT_LANGUAGES.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
       <label className="providerBox">
         <span>Transcript priority</span>
         <select value={transcriptPriority} onChange={(event) => onTranscriptPriorityChange(event.target.value as TranscriptPriority)}>
@@ -98,7 +129,7 @@ export function AiPanel({
         Model: {systemStatus?.hf_model ?? "-"} · HF route: {systemStatus?.hf_inference_provider ?? "-"}
       </p>
 
-      <StudyBlock title="Tóm tắt bài học" empty="Nhấn Summary để tạo bản tóm tắt từ transcript.">
+      <StudyBlock title={outputLanguage === "vi" ? "Tóm tắt bài học" : "Lesson summary"} empty="Nhấn Summary để tạo bản tóm tắt từ transcript.">
         {summary ? <div className="markdownLike">{summary.content}</div> : null}
       </StudyBlock>
 
@@ -110,14 +141,11 @@ export function AiPanel({
         {flashcards ? <ArtifactList artifact={flashcards} /> : null}
       </StudyBlock>
 
-      {user.role !== "student" ? (
+      {user.role === "admin" ? <AdminPanel currentUser={user} token={token} /> : null}
+      {user.role === "instructor" ? (
         <div className="rolePanel">
-          <strong>{user.role === "admin" ? "Admin console" : "Instructor console"}</strong>
-          <p>
-            {user.role === "admin"
-              ? "Admin có thể quản lý người dùng và quyền qua API /api/admin."
-              : `Bạn đang phụ trách ${managedCourseCount} course trong catalog.`}
-          </p>
+          <strong>Instructor console</strong>
+          <p>Bạn đang phụ trách {managedCourseCount} course trong catalog.</p>
         </div>
       ) : null}
     </aside>

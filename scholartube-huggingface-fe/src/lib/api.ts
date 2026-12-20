@@ -35,6 +35,20 @@ export class ApiError extends Error {
   }
 }
 
+/** AI generation can take minutes on long videos; give up after this long. */
+export const AI_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+/**
+ * Called whenever an authenticated request gets 401 (expired or revoked token), whichever part
+ * of the app made it, so the session ends everywhere at once.
+ */
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function request<T>(path: string, init?: RequestInit, token?: string): Promise<T> {
   let response: Response;
   try {
@@ -47,11 +61,18 @@ async function request<T>(path: string, init?: RequestInit, token?: string): Pro
         ...(init?.headers ?? {}),
       },
     });
-  } catch {
+  } catch (exception) {
+    if (exception instanceof DOMException && exception.name === "TimeoutError") {
+      throw new ApiError("The request took too long. Try again later.", 0);
+    }
+    if (exception instanceof DOMException && exception.name === "AbortError") {
+      throw new ApiError("Request cancelled.", REQUEST_CANCELLED);
+    }
     throw new ApiError(`Cannot reach the API at ${API_BASE_URL}. Is the backend running?`, 0);
   }
 
   if (!response.ok) {
+    if (response.status === 401 && token) unauthorizedHandler?.();
     throw new ApiError(await readErrorMessage(response), response.status);
   }
 
@@ -71,7 +92,10 @@ async function readErrorMessage(response: Response): Promise<string> {
     const body = JSON.parse(raw) as { detail?: unknown };
     return formatDetail(body.detail) ?? fallback;
   } catch {
-    return raw;
+    // Short plain-text bodies are shown; HTML error pages from proxies are not.
+    const contentType = response.headers.get("content-type") ?? "";
+    const looksLikeHtml = /^\s*</.test(raw);
+    return !looksLikeHtml && contentType.startsWith("text/plain") && raw.length <= 300 ? raw.trim() : fallback;
   }
 }
 
@@ -158,18 +182,27 @@ export function updateUserRole(userId: string, role: UserRole, token: string): P
   }, token);
 }
 
-export function getCourses(userId?: string, category?: string, query?: string, token?: string): Promise<CourseListRead[]> {
-  const params = new URLSearchParams();
-  if (userId) params.set("user_id", userId);
-  if (category && category !== "all") params.set("category", category);
-  if (query) params.set("q", query);
-  const suffix = params.toString() ? `?${params.toString()}` : "";
-  return request<CourseListRead[]>(`/marketplace/courses${suffix}`, { cache: "no-store" }, token);
+export const COURSE_PAGE_SIZE = 24;
+
+export interface CourseQuery {
+  category?: string;
+  query?: string;
+  limit?: number;
+  offset?: number;
 }
 
-export function getCourse(courseId: string, userId?: string, token?: string): Promise<CourseDetailRead> {
-  const suffix = userId ? `?user_id=${encodeURIComponent(userId)}` : "";
-  return request<CourseDetailRead>(`/marketplace/courses/${encodeURIComponent(courseId)}${suffix}`, { cache: "no-store" }, token);
+/** Courses for the signed-in user (the backend reads the user from the token). */
+export function getCourses({ category, query, limit = COURSE_PAGE_SIZE, offset = 0 }: CourseQuery, token: string): Promise<CourseListRead[]> {
+  const params = new URLSearchParams();
+  if (category && category !== "all") params.set("category", category);
+  if (query) params.set("q", query);
+  params.set("limit", String(limit));
+  if (offset) params.set("offset", String(offset));
+  return request<CourseListRead[]>(`/marketplace/courses?${params.toString()}`, { cache: "no-store" }, token);
+}
+
+export function getCourse(courseId: string, token: string): Promise<CourseDetailRead> {
+  return request<CourseDetailRead>(`/marketplace/courses/${encodeURIComponent(courseId)}`, { cache: "no-store" }, token);
 }
 
 export function enrollCourse(userId: string, courseId: string, token?: string): Promise<EnrollmentRead> {
@@ -191,20 +224,34 @@ export function getLessonStudyState(lessonId: string, token: string, language: L
   return request<LessonStudyStateRead>(`/marketplace/lessons/${encodeURIComponent(lessonId)}/study-state${query}`, { cache: "no-store" }, token);
 }
 
-export function createLessonSummary(lessonId: string, payload: LessonSummaryPayload, token?: string): Promise<SummaryRead> {
+export function createLessonSummary(lessonId: string, payload: LessonSummaryPayload, token: string, signal?: AbortSignal): Promise<SummaryRead> {
   return request<SummaryRead>(`/marketplace/lessons/${encodeURIComponent(lessonId)}/summary`, {
     method: "POST",
     body: JSON.stringify(payload),
+    signal: aiSignal(signal),
   }, token);
 }
 
-export function createLessonArtifact(lessonId: string, payload: LessonArtifactPayload, token?: string): Promise<StudyArtifactRead> {
+export function createLessonArtifact(lessonId: string, payload: LessonArtifactPayload, token: string, signal?: AbortSignal): Promise<StudyArtifactRead> {
   return request<StudyArtifactRead>(`/marketplace/lessons/${encodeURIComponent(lessonId)}/artifacts`, {
     method: "POST",
     body: JSON.stringify(payload),
+    signal: aiSignal(signal),
   }, token);
 }
 
+function aiSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+/** Status used for requests the user cancelled. */
+export const REQUEST_CANCELLED = -1;
+
 export function isUnauthorized(exception: unknown): boolean {
   return exception instanceof ApiError && exception.status === 401;
+}
+
+export function isCancelled(exception: unknown): boolean {
+  return exception instanceof ApiError && exception.status === REQUEST_CANCELLED;
 }

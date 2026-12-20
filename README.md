@@ -13,7 +13,7 @@ ScholarTube Edu (Hugging Face edition) is an AI-powered course marketplace for a
 
 ## Quick start
 
-Requirements: Node.js 20.9+ and Python 3.11+.
+Requirements: Node.js 22.12+ and Python 3.11+.
 
 1. Start the backend on port 8000:
 
@@ -47,6 +47,6 @@ CI runs on every pull request and on `main`:
 
 - Frontend: `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`
 - Backend: `ruff check .`, `pytest` on SQLite and PostgreSQL, and a dry run of the PostgreSQL migrations
-- Docker: both images build
+- Docker: both images build and start healthy with production defaults
 
 Run them locally from each folder before opening a pull request. See each folder's README for details.
