@@ -5,7 +5,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
 Language = Literal["vi", "en"]
 DetailLevel = Literal["brief", "standard", "deep"]
 ArtifactType = Literal["key_concepts", "flashcards", "quiz", "outline"]
@@ -14,11 +13,15 @@ ArtifactType = Literal["key_concepts", "flashcards", "quiz", "outline"]
 class HealthRead(BaseModel):
     status: str
     app_name: str
+
+
+class SystemStatusRead(BaseModel):
     environment: str
     database: str
     ai_provider: str
     hf_configured: bool
     hf_model: str
+    hf_allowed_models: list[str]
     hf_inference_provider: str
 
 
@@ -27,7 +30,7 @@ class TranscriptLoadCreate(BaseModel):
     add_video_info: bool = False
     chunked: bool = True
     chunk_size_seconds: int = Field(default=120, ge=15, le=600)
-    preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=5)
+    preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=2)
     translate_to: Language | None = None
 
 
@@ -39,7 +42,7 @@ class SummaryCreate(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=1.0)
     model_name: str | None = None
     chunk_size_seconds: int = Field(default=120, ge=15, le=600)
-    preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=5)
+    preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=2)
     translate_to: Language | None = None
 
 
@@ -51,7 +54,7 @@ class StudyArtifactCreate(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=1.0)
     model_name: str | None = None
     chunk_size_seconds: int = Field(default=120, ge=15, le=600)
-    preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=5)
+    preferred_languages: list[Language] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=2)
     translate_to: Language | None = None
 
 
