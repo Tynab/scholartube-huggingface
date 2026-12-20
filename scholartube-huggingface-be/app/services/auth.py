@@ -8,42 +8,39 @@ import os
 import time
 from typing import Any
 
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models.learning import User
 
-PBKDF2_ITERATIONS = 240_000
+# OWASP (2023) recommends at least 600,000 iterations for PBKDF2-HMAC-SHA256.
+PBKDF2_ITERATIONS = 600_000
+HASH_ALGORITHM = "pbkdf2_sha256"
+
+bearer_scheme = HTTPBearer(auto_error=False, description="Access token from /api/auth/login")
 
 
-def hash_password(password: str, *, salt: bytes | None = None) -> str:
+def hash_password(password: str, *, salt: bytes | None = None, iterations: int = PBKDF2_ITERATIONS) -> str:
     salt_bytes = salt or os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, PBKDF2_ITERATIONS)
-    return "pbkdf2_sha256${}${}${}".format(
-        PBKDF2_ITERATIONS,
-        _b64encode(salt_bytes),
-        _b64encode(digest),
-    )
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, iterations)
+    return f"{HASH_ALGORITHM}${iterations}${_b64encode(salt_bytes)}${_b64encode(digest)}"
 
 
 def verify_password(password: str, password_hash: str | None) -> bool:
-    if not password_hash:
+    parsed = _parse_hash(password_hash)
+    if not parsed:
         return False
-
-    try:
-        algorithm, iterations_raw, salt_raw, digest_raw = password_hash.split("$", 3)
-        if algorithm != "pbkdf2_sha256":
-            return False
-        iterations = int(iterations_raw)
-        salt = _b64decode(salt_raw)
-        expected = _b64decode(digest_raw)
-    except (ValueError, TypeError):
-        return False
-
+    iterations, salt, expected = parsed
     actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
     return hmac.compare_digest(actual, expected)
+
+
+def password_needs_rehash(password_hash: str | None) -> bool:
+    parsed = _parse_hash(password_hash)
+    return parsed is None or parsed[0] < PBKDF2_ITERATIONS
 
 
 def create_access_token(user: User, settings: Settings | None = None) -> str:
@@ -51,8 +48,8 @@ def create_access_token(user: User, settings: Settings | None = None) -> str:
     now = int(time.time())
     payload = {
         "sub": user.id,
-        "email": user.email,
         "role": user.role,
+        "ver": int(getattr(user, "token_version", 0) or 0),
         "iat": now,
         "exp": now + resolved_settings.access_token_expire_minutes * 60,
     }
@@ -66,36 +63,68 @@ def decode_access_token(token: str, settings: Settings | None = None) -> dict[st
     try:
         payload_segment, signature = token.split(".", 1)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token.") from exc
+        raise _unauthorized("Invalid token.") from exc
 
     expected_signature = _sign(payload_segment, resolved_settings.secret_key)
     if not hmac.compare_digest(signature, expected_signature):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token signature.")
+        raise _unauthorized("Invalid token signature.")
 
     try:
         payload = json.loads(_b64decode(payload_segment))
     except (json.JSONDecodeError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload.") from exc
+        raise _unauthorized("Invalid token payload.") from exc
 
-    if int(payload.get("exp", 0)) < int(time.time()):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired.")
+    if not isinstance(payload, dict) or int(payload.get("exp", 0)) < int(time.time()):
+        raise _unauthorized("Token expired.")
 
     return payload
 
 
 def get_current_user(
-    authorization: str | None = Header(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token.")
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise _unauthorized("Missing bearer token.")
 
-    token = authorization.removeprefix("Bearer ").strip()
-    payload = decode_access_token(token)
+    payload = decode_access_token(credentials.credentials.strip())
     user = db.get(User, payload.get("sub"))
     if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found.")
+        raise _unauthorized("User not found.")
+    if int(payload.get("ver", 0)) != user.token_version:
+        raise _unauthorized("Session has been signed out.")
     return user
+
+
+def require_roles(*roles: str):
+    """Dependency factory: the current user must have one of the given roles."""
+
+    def dependency(current_user: User = Depends(get_current_user)) -> User:
+        if current_user.role not in roles:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have permission for this action.")
+        return current_user
+
+    return dependency
+
+
+def _parse_hash(password_hash: str | None) -> tuple[int, bytes, bytes] | None:
+    if not password_hash:
+        return None
+    try:
+        algorithm, iterations_raw, salt_raw, digest_raw = password_hash.split("$", 3)
+        if algorithm != HASH_ALGORITHM:
+            return None
+        return int(iterations_raw), _b64decode(salt_raw), _b64decode(digest_raw)
+    except (ValueError, TypeError):
+        return None
+
+
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _sign(payload_segment: str, secret_key: str) -> str:

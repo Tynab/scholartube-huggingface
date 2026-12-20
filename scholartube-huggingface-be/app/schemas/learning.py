@@ -3,10 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app.schemas.video import StudyArtifactRead, SummaryRead
-
 
 Role = Literal["student", "instructor", "admin"]
 
@@ -22,10 +21,15 @@ class UserRead(BaseModel):
 
 
 class AuthRegisterCreate(BaseModel):
+    """Self-registration always creates a student; an admin grants other roles."""
+
     name: str = Field(min_length=2, max_length=160)
-    email: str = Field(min_length=5, max_length=255)
+    email: EmailStr = Field(max_length=255)
     password: str = Field(min_length=8, max_length=128)
-    role: Literal["student", "instructor"] = "student"
+
+
+class UserRoleUpdate(BaseModel):
+    role: Role
 
 
 class AuthLoginCreate(BaseModel):
@@ -94,7 +98,9 @@ class LessonRead(BaseModel):
     position: int
     duration_minutes: int
     is_preview: bool
-    youtube_url: str
+    # Null when the viewer has no access to the lesson (not enrolled and not a preview).
+    youtube_url: str | None = None
+    locked: bool = False
 
 
 class SectionRead(BaseModel):
@@ -140,7 +146,7 @@ class LessonSummaryCreate(BaseModel):
     temperature: float = Field(default=0.2, ge=0, le=1)
     model_name: str | None = None
     chunk_size_seconds: int = Field(default=120, ge=15, le=600)
-    preferred_languages: list[Literal["vi", "en"]] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=5)
+    preferred_languages: list[Literal["vi", "en"]] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=2)
     translate_to: Literal["vi", "en"] | None = None
 
 
@@ -150,7 +156,7 @@ class LessonArtifactCreate(BaseModel):
     temperature: float = Field(default=0.2, ge=0, le=1)
     model_name: str | None = None
     chunk_size_seconds: int = Field(default=120, ge=15, le=600)
-    preferred_languages: list[Literal["vi", "en"]] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=5)
+    preferred_languages: list[Literal["vi", "en"]] = Field(default_factory=lambda: ["vi", "en"], min_length=1, max_length=2)
     translate_to: Literal["vi", "en"] | None = None
 
 

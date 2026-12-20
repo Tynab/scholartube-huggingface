@@ -17,14 +17,18 @@ RUN pip install --upgrade pip \
     && pip install --requirement requirements.txt
 
 COPY --chown=scholartube:scholartube app ./app
-COPY --chown=scholartube:scholartube docker-entrypoint.sh ./
+COPY --chown=scholartube:scholartube migrations ./migrations
+COPY --chown=scholartube:scholartube scripts ./scripts
+COPY --chown=scholartube:scholartube alembic.ini pyproject.toml docker-entrypoint.sh ./
 RUN chmod 0555 docker-entrypoint.sh
 
 FROM base AS test
+COPY requirements-dev.txt ./
+RUN pip install --requirement requirements-dev.txt
 COPY --chown=scholartube:scholartube tests ./tests
 USER scholartube
 ENV SQLITE_PATH=/tmp/scholartube-test.db
-CMD ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]
+CMD ["python", "-m", "pytest"]
 
 FROM base AS runtime
 USER scholartube

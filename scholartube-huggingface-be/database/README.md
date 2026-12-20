@@ -1,10 +1,33 @@
-# Sample Database Data
+# Database
 
-Use `schema.sql` to create ScholarTube Edu tables, then `sample_data.sql` to reset and preload demo data.
+The schema is managed with Alembic (`migrations/`). The backend applies pending migrations on startup (`DB_AUTO_MIGRATE=true`), or you can run them yourself from `scholartube-huggingface-be`:
 
-`sample_data.sql` truncates demo tables before inserting fixed sample IDs. This avoids foreign-key mismatches if the backend already auto-seeded random UUIDs earlier. Do not run it on production data you want to preserve.
+```bash
+alembic upgrade head          # uses DATABASE_URL / DB_* / SQLITE_PATH from .env
+python -m scripts.init_db     # same thing through the app
+alembic upgrade head --sql    # print the SQL instead of running it
+```
 
-Demo accounts:
+A database created before migrations existed (by the old `schema.sql` or `create_all`) is detected and stamped at the first revision automatically, then upgraded.
+
+To change the schema, edit the models in `app/models`, then add a migration:
+
+```bash
+alembic revision --autogenerate -m "describe the change"
+```
+
+`tests/test_migrations.py` fails when the models and migrations drift apart.
+
+## Demo data
+
+`sample_data.sql` resets the demo tables and inserts fixed sample IDs. Do not run it on data you want to keep.
+
+```bash
+alembic upgrade head
+psql "$DATABASE_URL" -f database/sample_data.sql
+```
+
+Demo accounts (public password, local and demo environments only):
 
 ```text
 student@scholartube.edu / Demo@12345
@@ -14,18 +37,4 @@ mai.le@scholartube.edu / Demo@12345
 khoa.pham@scholartube.edu / Demo@12345
 ```
 
-PostgreSQL example:
-
-```bash
-psql "$DATABASE_URL" -f backend/database/schema.sql
-psql "$DATABASE_URL" -f backend/database/sample_data.sql
-```
-
-Local SQLite note:
-
-```bash
-cd backend
-python scripts/init_db.py
-```
-
-`schema.sql` is written for PostgreSQL/Supabase. For local SQLite, let SQLAlchemy create tables through `python scripts/init_db.py` or backend startup. The same demo data is seeded automatically on backend startup when the course catalog is empty.
+The backend seeds the same data on startup when the course catalog is empty and `SEED_DEMO_DATA` is on (the default only in `development`, `dev`, `local` and `test`).

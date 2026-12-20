@@ -1,10 +1,12 @@
-from app.db.base import Base
+"""Create or upgrade the database schema. Run from scholartube-huggingface-be: `python -m scripts.init_db`."""
+
+from app.db.migrate import upgrade_database
 from app.db.session import engine
 
 
 def main() -> None:
-    Base.metadata.create_all(bind=engine)
-    print("Database tables are ready.")
+    upgrade_database(engine)
+    print("Database schema is up to date.")
 
 
 if __name__ == "__main__":

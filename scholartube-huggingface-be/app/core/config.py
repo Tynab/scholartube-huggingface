@@ -7,9 +7,17 @@ from urllib.parse import quote_plus
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+LOCAL_ENVIRONMENTS = {"development", "dev", "local", "test"}
+INSECURE_SECRET_KEYS = {"", "dev-scholar-tube-edu-change-me", "change-me-in-production"}
+MIN_SECRET_KEY_LENGTH = 32
+
+
+def _split_csv(value: str | None) -> list[str]:
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
+
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True)
 
     app_name: str = Field(default="ScholarTube Edu — Hugging Face", alias="APP_NAME")
     environment: str = Field(default="development", alias="ENVIRONMENT")
@@ -18,14 +26,33 @@ class Settings(BaseSettings):
         alias="BACKEND_CORS_ORIGINS",
     )
     secret_key: str = Field(default="dev-scholar-tube-edu-change-me", alias="SECRET_KEY")
-    access_token_expire_minutes: int = Field(default=10080, alias="ACCESS_TOKEN_EXPIRE_MINUTES")
+    access_token_expire_minutes: int = Field(default=1440, ge=5, alias="ACCESS_TOKEN_EXPIRE_MINUTES")
 
+    # Demo accounts use a public password, so they are only created in local environments
+    # unless SEED_DEMO_DATA is set explicitly.
+    seed_demo_data: bool | None = Field(default=None, alias="SEED_DEMO_DATA")
+    db_auto_migrate: bool = Field(default=True, alias="DB_AUTO_MIGRATE")
+
+    login_max_attempts: int = Field(default=10, ge=1, alias="LOGIN_MAX_ATTEMPTS")
+    login_window_minutes: int = Field(default=15, ge=1, alias="LOGIN_WINDOW_MINUTES")
+    ai_requests_per_hour: int = Field(default=30, ge=1, alias="AI_REQUESTS_PER_HOUR")
+
+    # Hugging Face is the only AI provider in this edition.
     hf_token: str | None = Field(default=None, alias="HF_TOKEN")
     hf_model: str = Field(default="Qwen/Qwen2.5-7B-Instruct", alias="HF_MODEL")
+    # Extra models a client may request (comma-separated). Anything else is refused, so a client
+    # cannot pick an expensive model on the operator's token.
+    hf_allowed_models: str = Field(default="", alias="HF_ALLOWED_MODELS")
     hf_inference_provider: str = Field(default="auto", alias="HF_INFERENCE_PROVIDER")
     hf_max_tokens: int = Field(default=1200, ge=128, le=8192, alias="HF_MAX_TOKENS")
     hf_timeout_seconds: float = Field(default=120, gt=0, le=600, alias="HF_TIMEOUT_SECONDS")
     hf_reduce_batch_size: int = Field(default=8, ge=2, le=20, alias="HF_REDUCE_BATCH_SIZE")
+    # Upper bound on first-pass (map) calls per request. Longer transcripts are merged into this
+    # many consecutive groups, so the whole video is still covered.
+    hf_max_map_calls: int = Field(default=24, ge=1, le=100, alias="HF_MAX_MAP_CALLS")
+    hf_max_concurrency: int = Field(default=4, ge=1, le=16, alias="HF_MAX_CONCURRENCY")
+
+    youtube_proxy_url: str | None = Field(default=None, alias="YOUTUBE_PROXY_URL")
 
     database_url: str | None = Field(default=None, alias="DATABASE_URL")
     db_host: str | None = Field(default=None, alias="DB_HOST")
@@ -37,8 +64,26 @@ class Settings(BaseSettings):
     sqlite_path: str = Field(default="./scholartube.db", alias="SQLITE_PATH")
 
     @property
+    def is_local_environment(self) -> bool:
+        return self.environment.strip().lower() in LOCAL_ENVIRONMENTS
+
+    @property
+    def should_seed_demo_data(self) -> bool:
+        return self.is_local_environment if self.seed_demo_data is None else self.seed_demo_data
+
+    def validate_runtime(self) -> None:
+        """Refuse to start outside local development with a missing or placeholder SECRET_KEY."""
+        if self.is_local_environment:
+            return
+        if self.secret_key in INSECURE_SECRET_KEYS or len(self.secret_key) < MIN_SECRET_KEY_LENGTH:
+            raise RuntimeError(
+                f"SECRET_KEY must be set to a random value of at least {MIN_SECRET_KEY_LENGTH} characters "
+                f"when ENVIRONMENT={self.environment!r}."
+            )
+
+    @property
     def cors_origins(self) -> list[str]:
-        return [origin.strip() for origin in self.backend_cors_origins.split(",") if origin.strip()]
+        return _split_csv(self.backend_cors_origins)
 
     @property
     def is_postgres_configured(self) -> bool:
@@ -62,16 +107,25 @@ class Settings(BaseSettings):
         return f"sqlite:///{self.sqlite_path}"
 
     @property
-    def public_status(self) -> dict[str, Any]:
-        database_kind = "sqlite" if self.sqlalchemy_database_uri.startswith("sqlite") else "postgres"
+    def database_kind(self) -> str:
+        return "sqlite" if self.sqlalchemy_database_uri.startswith("sqlite") else "postgres"
+
+    @property
+    def system_status(self) -> dict[str, Any]:
         return {
             "environment": self.environment,
-            "database": database_kind,
+            "database": self.database_kind,
             "ai_provider": "huggingface",
             "hf_configured": bool(self.hf_token),
             "hf_model": self.hf_model,
+            "hf_allowed_models": self.allowed_models,
             "hf_inference_provider": self.hf_inference_provider,
         }
+
+    @property
+    def allowed_models(self) -> list[str]:
+        """The default model plus any extra models the operator allowed."""
+        return list(dict.fromkeys([self.hf_model, *_split_csv(self.hf_allowed_models)]))
 
 
 @lru_cache

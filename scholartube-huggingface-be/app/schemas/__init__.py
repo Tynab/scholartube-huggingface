@@ -14,6 +14,7 @@ from app.schemas.learning import (
     ProgressUpdate,
     SectionRead,
     UserRead,
+    UserRoleUpdate,
 )
 from app.schemas.video import (
     HealthRead,
@@ -21,6 +22,7 @@ from app.schemas.video import (
     StudyArtifactRead,
     SummaryCreate,
     SummaryRead,
+    SystemStatusRead,
     TranscriptChunkRead,
     TranscriptLoadCreate,
     VideoDetailRead,
@@ -47,9 +49,11 @@ __all__ = [
     "StudyArtifactRead",
     "SummaryCreate",
     "SummaryRead",
+    "SystemStatusRead",
     "TranscriptChunkRead",
     "TranscriptLoadCreate",
     "UserRead",
+    "UserRoleUpdate",
     "VideoDetailRead",
     "VideoRead",
 ]
