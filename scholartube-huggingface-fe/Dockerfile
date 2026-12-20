@@ -8,8 +8,11 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 FROM node:22-alpine AS builder
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
+# NEXT_PUBLIC_* values are embedded in the build, so they are build arguments.
 ARG NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
-ENV NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL}
+ARG NEXT_PUBLIC_DEMO_MODE=false
+ENV NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL} \
+    NEXT_PUBLIC_DEMO_MODE=${NEXT_PUBLIC_DEMO_MODE}
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY . .
 RUN npm run build

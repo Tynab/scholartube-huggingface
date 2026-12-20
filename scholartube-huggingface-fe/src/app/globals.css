@@ -943,3 +943,11 @@ select:focus {
     display: grid;
   }
 }
+
+.lessonItem.locked {
+  color: var(--muted, #6b7780);
+}
+
+.lessonItem.locked span {
+  opacity: 0.8;
+}

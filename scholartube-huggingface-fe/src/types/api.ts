@@ -6,12 +6,23 @@ export type UserRole = "student" | "instructor" | "admin";
 export interface HealthRead {
   status: string;
   app_name: string;
+}
+
+export interface SystemStatusRead {
   environment: string;
   database: string;
   ai_provider: "huggingface";
   hf_configured: boolean;
   hf_model: string;
+  /** Models a client may request: the default model first, then any extra allowed ones. */
+  hf_allowed_models: string[];
   hf_inference_provider: string;
+}
+
+/** Which subtitle track to try first, and an optional language to translate subtitles to. */
+export interface TranscriptOptions {
+  preferred_languages: Language[];
+  translate_to?: Language;
 }
 
 export interface TranscriptChunkRead {
@@ -61,11 +72,11 @@ export interface AuthLoginPayload {
   password: string;
 }
 
+/** Self-registration always creates a student account; admins grant other roles. */
 export interface AuthRegisterPayload {
   name: string;
   email: string;
   password: string;
-  role: "student" | "instructor";
 }
 
 export interface AuthTokenRead {
@@ -89,7 +100,9 @@ export interface LessonRead {
   position: number;
   duration_minutes: number;
   is_preview: boolean;
-  youtube_url: string;
+  /** Null while the lesson is locked for the viewer. */
+  youtube_url: string | null;
+  locked: boolean;
 }
 
 export interface SectionRead {
@@ -170,16 +183,14 @@ export interface VideoDetailRead extends VideoRead {
   study_artifacts: StudyArtifactRead[];
 }
 
-export interface TranscriptLoadPayload {
+export interface TranscriptLoadPayload extends TranscriptOptions {
   youtube_url: string;
   add_video_info: boolean;
   chunked: boolean;
   chunk_size_seconds: number;
-  preferred_languages: Language[];
-  translate_to?: Language;
 }
 
-export interface SummaryPayload {
+export interface SummaryPayload extends TranscriptOptions {
   video_id?: string;
   youtube_url?: string;
   language: Language;
@@ -187,11 +198,9 @@ export interface SummaryPayload {
   temperature: number;
   model_name?: string;
   chunk_size_seconds: number;
-  preferred_languages: Language[];
-  translate_to?: Language;
 }
 
-export interface StudyArtifactPayload {
+export interface StudyArtifactPayload extends TranscriptOptions {
   video_id?: string;
   youtube_url?: string;
   artifact_type: ArtifactType;
@@ -199,26 +208,20 @@ export interface StudyArtifactPayload {
   temperature: number;
   model_name?: string;
   chunk_size_seconds: number;
-  preferred_languages: Language[];
-  translate_to?: Language;
 }
 
-export interface LessonSummaryPayload {
+export interface LessonSummaryPayload extends TranscriptOptions {
   language: Language;
   detail_level: DetailLevel;
   temperature: number;
   model_name?: string;
   chunk_size_seconds: number;
-  preferred_languages: Language[];
-  translate_to?: Language;
 }
 
-export interface LessonArtifactPayload {
+export interface LessonArtifactPayload extends TranscriptOptions {
   artifact_type: "key_concepts" | "flashcards";
   language: Language;
   temperature: number;
   model_name?: string;
   chunk_size_seconds: number;
-  preferred_languages: Language[];
-  translate_to?: Language;
 }
